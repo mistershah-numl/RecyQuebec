@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { CheckCircle2, Database, FileSpreadsheet, ListChecks, Upload } from "lucide-react";
+import { CheckCircle2, Database, Download, FileSpreadsheet, ListChecks, Loader2, Upload } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -23,6 +23,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { downloadContactsCsv } from "@/lib/downloads";
 import { bandFunnelStats, contactStats, dashboardSnapshot, dashboardStats } from "@/lib/jobs.functions";
 
 export const Route = createFileRoute("/_authenticated/dashboard")({
@@ -45,21 +46,41 @@ function DashboardPage() {
   const fetchBandFunnel = useServerFn(bandFunnelStats);
   const fetchSnapshot = useServerFn(dashboardSnapshot);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
+  const [downloadingAll, setDownloadingAll] = useState(false);
+  // Counters are cheap (count-only queries). The two statistics queries read
+  // every contact, so they refresh less often to keep the database responsive.
   const { data } = useQuery({
     queryKey: ["dashboard-stats"],
     queryFn: () => fetchStats(),
-    refetchInterval: 5000,
+    refetchInterval: 10000,
   });
   const { data: stats } = useQuery({
     queryKey: ["contact-stats"],
     queryFn: () => fetchContactStats(),
-    refetchInterval: 15000,
+    refetchInterval: 60000,
   });
   const { data: funnel } = useQuery({
     queryKey: ["band-funnel-stats"],
     queryFn: () => fetchBandFunnel(),
-    refetchInterval: 15000,
+    refetchInterval: 60000,
   });
+
+  /** Every contact of every batch as one CSV. */
+  async function downloadAllContacts() {
+    setDownloadingAll(true);
+    const id = toast.loading("Preparing all contacts…");
+    try {
+      const d = new Date();
+      const name = `recyc-all-contacts-${d.toISOString().slice(0, 10)}.csv`;
+      const count = await downloadContactsCsv({}, name, (message) => toast.loading(message, { id }));
+      if (count === 0) toast.error("No contacts yet.", { id });
+      else toast.success(`Downloaded ${count.toLocaleString()} contact(s).`, { id });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Download failed.", { id });
+    } finally {
+      setDownloadingAll(false);
+    }
+  }
 
   async function saveSnapshot() {
     setSavingSnapshot(true);
@@ -148,7 +169,11 @@ function DashboardPage() {
       title="Dashboard"
       description="REQ contact enrichment pipeline"
       actions={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" onClick={() => void downloadAllContacts()} disabled={downloadingAll}>
+            {downloadingAll ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}
+            All contacts (CSV)
+          </Button>
           <Button variant="outline" onClick={saveSnapshot} disabled={savingSnapshot}>
             <FileSpreadsheet className="mr-2 h-4 w-4" />
             {savingSnapshot ? "Preparing…" : "Excel snapshot"}

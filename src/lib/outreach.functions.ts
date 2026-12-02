@@ -186,46 +186,61 @@ export const testAiKey = createServerFn({ method: "POST" })
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i;
 
+/**
+ * Filter shared by listing, exporting and bulk-deleting database contacts.
+ * job_id: a batch id, "manual" (added by hand / imported, no batch), or empty for all.
+ */
+type CrmFilter = { search?: string; job_id?: string | null };
+
+function applyCrmFilter(q: any, filter: CrmFilter) {
+  const s = (filter.search ?? "").trim().replace(/[%,()*]/g, " ").trim().slice(0, 120);
+  if (s) q = q.or(`company_name.ilike.%${s}%,email.ilike.%${s}%,contact_name.ilike.%${s}%,neq.ilike.%${s}%`);
+  if (filter.job_id === "manual") q = q.is("source_job_id", null);
+  else if (filter.job_id) q = q.eq("source_job_id", filter.job_id);
+  return q;
+}
+
+/** Last email-send status for each address (newest first), for the "Email sent" column. */
+async function sendMarks(supabase: any, userId: string, rawEmails: string[]) {
+  const emails = Array.from(new Set(rawEmails.map((e) => (e ?? "").trim().toLowerCase()).filter(Boolean)));
+  const marks = new Map<string, { last_sent_at: string; last_send_status: string }>();
+  for (let i = 0; i < emails.length; i += 100) {
+    const { data: sends } = await supabase
+      .from("email_sends")
+      .select("to_email, status, created_at")
+      .eq("user_id", userId)
+      .in("to_email", emails.slice(i, i + 100))
+      .order("created_at", { ascending: false })
+      .limit(1000);
+    for (const s of (sends ?? []) as any[]) {
+      const key = (s.to_email ?? "").trim().toLowerCase();
+      if (!key || marks.has(key)) continue;
+      marks.set(key, { last_sent_at: s.created_at, last_send_status: s.status });
+    }
+  }
+  return marks;
+}
+
 export const listCrmContacts = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((input: { search?: string; job_id?: string | null; limit?: number; offset?: number }) => input)
+  .inputValidator((input: CrmFilter & { limit?: number; offset?: number }) => input)
   .handler(async ({ data, context }) => {
     const limit = Math.min(Math.max(Number(data.limit ?? 50), 1), 200);
     const offset = Math.max(Number(data.offset ?? 0), 0);
     let q = (context.supabase as any)
       .from("crm_contacts")
       .select("*", { count: "exact" })
-      .eq("user_id", context.userId)
+      .eq("user_id", context.userId);
+    q = applyCrmFilter(q, data);
+    const { data: rows, count, error } = await q
       .order("created_at", { ascending: false })
+      .order("id", { ascending: true })
       .range(offset, offset + limit - 1);
-    if (data.search?.trim()) {
-      const s = data.search.trim().replace(/[%,]/g, " ");
-      q = q.or(`company_name.ilike.%${s}%,email.ilike.%${s}%,contact_name.ilike.%${s}%`);
-    }
-    if (data.job_id) q = q.eq("source_job_id", data.job_id);
-    const { data: rows, count, error } = await q;
     if (error) throw new Error(error.message);
 
     // Attach a minimal "emailed" marker for each row — details live on the Outreach page.
     const list = (rows ?? []) as any[];
-    const emails = Array.from(
-      new Set(list.map((r) => (r.email ?? "").trim().toLowerCase()).filter(Boolean)),
-    );
-    const marks = new Map<string, { last_sent_at: string; last_send_status: string }>();
-    if (emails.length) {
-      const { data: sends } = await (context.supabase as any)
-        .from("email_sends")
-        .select("to_email, status, created_at")
-        .eq("user_id", context.userId)
-        .in("to_email", emails)
-        .order("created_at", { ascending: false })
-        .limit(1000);
-      for (const s of (sends ?? []) as any[]) {
-        const key = (s.to_email ?? "").trim().toLowerCase();
-        if (!key || marks.has(key)) continue;
-        marks.set(key, { last_sent_at: s.created_at, last_send_status: s.status });
-      }
-    }
+    const marks = await sendMarks(context.supabase, context.userId, list.map((r) => r.email));
     const withMarks = list.map((r) => {
       const m = marks.get((r.email ?? "").trim().toLowerCase());
       return { ...r, last_sent_at: m?.last_sent_at ?? null, last_send_status: m?.last_send_status ?? null };
@@ -234,18 +249,223 @@ export const listCrmContacts = createServerFn({ method: "GET" })
     return { rows: withMarks, count: count ?? 0 };
   });
 
+const CRM_EXPORT_PAGE = 500;
+
+/**
+ * Database export, one page at a time (the browser loops on next_offset).
+ * Unlike the table listing, there is no 200-row cap: every matching contact
+ * ends up in the file.
+ */
+export const exportCrmContactsPage = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: CrmFilter & { offset?: number }) => input)
+  .handler(async ({ data, context }) => {
+    const offset = Math.max(Number(data.offset ?? 0), 0);
+    let q = (context.supabase as any)
+      .from("crm_contacts")
+      .select(
+        "id,company_name,contact_name,title,email,phone,domain,city,neq,notes,source,source_job_id,created_at,batch_jobs:source_job_id(name)",
+      )
+      .eq("user_id", context.userId);
+    q = applyCrmFilter(q, data);
+    const { data: rows, error } = await q
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: true })
+      .range(offset, offset + CRM_EXPORT_PAGE - 1);
+    if (error) throw new Error(error.message);
+    const list = (rows ?? []) as any[];
+    const marks = await sendMarks(context.supabase, context.userId, list.map((r) => r.email));
+    return {
+      rows: list.map((r) => {
+        const m = marks.get((r.email ?? "").trim().toLowerCase());
+        return {
+          id: String(r.id),
+          "Company Name": r.company_name ?? "",
+          "Contact Name": r.contact_name ?? "",
+          Title: r.title ?? "",
+          Email: r.email ?? "",
+          Phone: r.phone ?? "",
+          City: r.city ?? "",
+          NEQ: r.neq ?? "",
+          Domain: r.domain ?? "",
+          Notes: r.notes ?? "",
+          Source: r.source ?? "",
+          Batch: r.batch_jobs?.name ?? (r.source_job_id ? "" : "Manual / imported"),
+          "Email Sent": m?.last_send_status ?? "not sent",
+          "Last Sent At": m?.last_sent_at ? new Date(m.last_sent_at).toISOString() : "",
+          "Added At": r.created_at ? new Date(r.created_at).toISOString() : "",
+        };
+      }),
+      next_offset: list.length < CRM_EXPORT_PAGE ? null : offset + list.length,
+    };
+  });
+
+/** Edits one saved contact (any field left out is unchanged). */
+export const updateCrmContact = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator(
+    (input: {
+      id: string;
+      company_name?: string;
+      contact_name?: string | null;
+      title?: string | null;
+      email?: string | null;
+      phone?: string | null;
+      city?: string | null;
+      domain?: string | null;
+      neq?: string | null;
+      notes?: string | null;
+    }) => input,
+  )
+  .handler(async ({ data, context }) => {
+    const patch: Record<string, string | null> = {};
+    const text = (v: unknown, max = 300) => {
+      const s = typeof v === "string" ? v.trim().slice(0, max) : "";
+      return s || null;
+    };
+    if ("company_name" in data) {
+      const name = text(data.company_name);
+      if (!name) throw new Error("Company name is required.");
+      patch["company_name"] = name;
+    }
+    for (const key of ["contact_name", "title", "phone", "city", "domain", "neq"] as const) {
+      if (key in data) patch[key] = text(data[key]);
+    }
+    if ("notes" in data) patch["notes"] = text(data.notes, 4000);
+    if ("email" in data) {
+      const email = text(data.email)?.toLowerCase() ?? null;
+      if (email && !EMAIL_RE.test(email)) throw new Error("That email address is not valid.");
+      if (email) {
+        const { data: clash } = await (context.supabase as any)
+          .from("crm_contacts")
+          .select("id, company_name")
+          .eq("user_id", context.userId)
+          .eq("email", email)
+          .neq("id", data.id)
+          .limit(1);
+        if (clash?.length) throw new Error(`${email} is already saved for ${clash[0].company_name}.`);
+      }
+      patch["email"] = email;
+    }
+    if (!Object.keys(patch).length) return { ok: true };
+    const { error } = await (context.supabase as any)
+      .from("crm_contacts")
+      .update(patch)
+      .eq("id", data.id)
+      .eq("user_id", context.userId);
+    if (error) throw new Error(error.message);
+    return { ok: true };
+  });
+
+const BATCH_IMPORT_PAGE = 500;
+
+/**
+ * Copies one batch's results into the database, one page per call (the
+ * browser loops on next_offset, so batches of any size work).
+ *  mode "verified": only Verified / MX Verified contacts with an email
+ *  mode "email":    every contact with an email
+ *  mode "all":      every contact, including phone-only ones
+ * Duplicates are skipped: an email already in the database, or a result
+ * already copied from this batch earlier.
+ */
+export const addBatchToCrm = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { job_id: string; mode: "verified" | "email" | "all"; offset?: number }) => input)
+  .handler(async ({ data, context }) => {
+    const offset = Math.max(Number(data.offset ?? 0), 0);
+    let q = context.supabase
+      .from("contacts")
+      .select("id,job_id,company_name,executive_name,title,email,phone,domain,city,neq,source,source_row,verification_status")
+      .eq("user_id", context.userId)
+      .eq("job_id", data.job_id);
+    if (data.mode !== "all") q = q.not("email", "is", null);
+    if (data.mode === "verified") q = q.in("verification_status", ["Verified", "MX Verified"]);
+    const { data: rows, error } = await q
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + BATCH_IMPORT_PAGE - 1);
+    if (error) throw new Error(error.message);
+    const list = (rows ?? []) as any[];
+
+    const emails = Array.from(new Set(list.map((r) => String(r.email ?? "").toLowerCase()).filter(Boolean)));
+    const existingEmails = new Set<string>();
+    for (let i = 0; i < emails.length; i += 200) {
+      const { data: found } = await (context.supabase as any)
+        .from("crm_contacts")
+        .select("email")
+        .eq("user_id", context.userId)
+        .in("email", emails.slice(i, i + 200));
+      for (const r of (found ?? []) as any[]) existingEmails.add(String(r.email).toLowerCase());
+    }
+    const ids = list.map((r) => r.id);
+    const alreadyCopied = new Set<string>();
+    for (let i = 0; i < ids.length; i += 200) {
+      const { data: found } = await (context.supabase as any)
+        .from("crm_contacts")
+        .select("source_contact_id")
+        .eq("user_id", context.userId)
+        .eq("source_job_id", data.job_id)
+        .in("source_contact_id", ids.slice(i, i + 200));
+      for (const r of (found ?? []) as any[]) if (r.source_contact_id) alreadyCopied.add(String(r.source_contact_id));
+    }
+
+    const seen = new Set<string>();
+    const payload = list
+      .filter((r) => !alreadyCopied.has(String(r.id)))
+      .map((r) => ({
+        user_id: context.userId,
+        company_name: r.company_name,
+        contact_name: r.executive_name,
+        title: r.title,
+        email: r.email ? String(r.email).toLowerCase() : null,
+        phone: r.phone,
+        domain: r.domain,
+        city: r.city,
+        neq: r.neq,
+        source: r.source ?? "batch",
+        source_job_id: r.job_id,
+        source_contact_id: r.id,
+        extra: r.source_row ?? {},
+      }))
+      .filter((r) => {
+        if (!r.email) return true;
+        if (existingEmails.has(r.email) || seen.has(r.email)) return false;
+        seen.add(r.email);
+        return true;
+      });
+
+    if (payload.length) {
+      const { error: insErr } = await (context.supabase as any).from("crm_contacts").insert(payload);
+      if (insErr) throw new Error(insErr.message);
+    }
+    return {
+      scanned: list.length,
+      inserted: payload.length,
+      skipped: list.length - payload.length,
+      next_offset: list.length < BATCH_IMPORT_PAGE ? null : offset + list.length,
+    };
+  });
+
 /** Batches of contacts saved into the curated database, grouped by source batch job. */
 export const listCrmBatches = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data, error } = await (context.supabase as any)
-      .from("crm_contacts")
-      .select("source_job_id, created_at, batch_jobs:source_job_id(name)")
-      .eq("user_id", context.userId)
-      .limit(5000);
-    if (error) throw new Error(error.message);
+    // Paged: a single request stops at 1,000 rows, which made counts wrong
+    // once the database grew past that.
+    const data: any[] = [];
+    for (let from = 0; from < 100_000; from += 1000) {
+      const { data: page, error } = await (context.supabase as any)
+        .from("crm_contacts")
+        .select("source_job_id, created_at, batch_jobs:source_job_id(name)")
+        .eq("user_id", context.userId)
+        .order("id", { ascending: true })
+        .range(from, from + 999);
+      if (error) throw new Error(error.message);
+      data.push(...((page ?? []) as any[]));
+      if ((page ?? []).length < 1000) break;
+    }
     const map = new Map<string, { job_id: string | null; name: string; count: number; last: string }>();
-    for (const r of (data ?? []) as any[]) {
+    for (const r of data) {
       const key = r.source_job_id ?? "manual";
       const entry = map.get(key) ?? {
         job_id: r.source_job_id ?? null,
@@ -392,9 +612,21 @@ export const addVerifiedToCrm = createServerFn({ method: "POST" })
 
 export const deleteCrmContacts = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((input: { ids?: string[]; job_id?: string | null; all?: boolean }) => input)
+  .inputValidator(
+    (input: { ids?: string[]; job_id?: string | null; all?: boolean; filter?: CrmFilter }) => input,
+  )
   .handler(async ({ data, context }) => {
     let q = (context.supabase as any).from("crm_contacts").delete().eq("user_id", context.userId);
+    if (data.filter) {
+      // "Delete all matching": the current search and/or batch filter. An empty
+      // filter would wipe the whole database, so it also needs all: true.
+      const hasFilter = Boolean(data.filter.search?.trim() || data.filter.job_id);
+      if (!hasFilter && data.all !== true) throw new Error("Nothing selected.");
+      q = applyCrmFilter(q, data.filter);
+      const { error } = await q;
+      if (error) throw new Error(error.message);
+      return { ok: true };
+    }
     if (data.ids?.length) q = q.in("id", data.ids.slice(0, 2000));
     else if (data.job_id) q = q.eq("source_job_id", data.job_id);
     else if (data.job_id === null && data.all !== true) q = q.is("source_job_id", null);

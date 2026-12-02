@@ -169,19 +169,19 @@ function DocsPage() {
               </p>
             </Step>
 
-            <Step n="6" title="Pattern generation">
+            <Step n="6" title="No generated addresses">
               <p>
-                If an executive name and a company domain are known but no address was published, standard corporate
-                patterns are generated (<code>first.last@</code>, <code>flast@</code>, <code>first@</code>, …). These
-                are candidates only — they must survive verification before they can score highly.
+                The system never invents an email. Name patterns (<code>first.last@</code>, <code>flast@</code>, …) are
+                not generated, and an address proposed by the AI is discarded unless it is actually published on a page
+                found for the company. An executive without a published mailbox is kept by name only.
               </p>
             </Step>
 
             <Step n="7" title="Generic-mailbox fallback">
               <p>
                 When no personal mailbox exists anywhere, generic company mailboxes (<code>info@</code>,{" "}
-                <code>contact@</code>, <code>admin@</code>, <code>ventes@</code>) found on the site — or generated on the
-                confirmed domain — are used and tagged <Badge variant="secondary">company</Badge> so you know it isn't a
+                <code>contact@</code>, <code>admin@</code>, <code>ventes@</code>) published on the site are used and
+                tagged <Badge variant="secondary">company</Badge> so you know it isn't a
                 named executive.
               </p>
             </Step>
@@ -355,8 +355,9 @@ if (worker) {
             </li>
             <li>
               <span className="text-foreground">Choose targets</span> — web search, registry, directories, LinkedIn,
-              Facebook, domain guessing, deep crawl, pattern emails; set Country Lock (Canada), extra keywords, and any
-              custom sites you want searched.
+              Facebook, domain guessing, deep crawl, the optional institutional fallback (&ldquo;Direction -
+              Company&rdquo; when no named person exists); set Country Lock (Canada), extra keywords, and any custom
+              sites you want searched.
             </li>
             <li>
               <span className="text-foreground">Start</span> — watch the progress card and terminal. You can pause and
@@ -395,8 +396,7 @@ if (worker) {
               right, but no independent page ties it to this company yet.
             </li>
             <li>
-              <span className="text-foreground">Unverified</span> — found by pattern generation or a weak source; no
-              corroboration.
+              <span className="text-foreground">Unverified</span> — found on a weak source only; no corroboration.
             </li>
             <li>
               <span className="text-foreground">Invalid</span> — syntax failure, no MX record, disposable/role-blocked

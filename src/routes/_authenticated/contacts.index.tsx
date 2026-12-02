@@ -37,7 +37,8 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { collectiveScore, scoreLabel } from "@/lib/domain-authority";
-import { cleanupContactWebsites, deleteContacts, exportContacts, listContacts, recheckContacts } from "@/lib/jobs.functions";
+import { cleanupContactWebsites, deleteContacts, listContacts, listJobs, recheckContacts } from "@/lib/jobs.functions";
+import { downloadContactsCsv, fileSlug } from "@/lib/downloads";
 import { addVerifiedToCrm } from "@/lib/outreach.functions";
 import { SendEmailDialog, type EmailRecipient } from "@/components/SendEmailDialog";
 
@@ -82,7 +83,8 @@ function Field({ label, value, mono }: { label: string; value?: string | null; m
 
 function ContactsPage() {
   const fetchContacts = useServerFn(listContacts);
-  const doExport = useServerFn(exportContacts);
+  const fetchJobs = useServerFn(listJobs);
+  const [exporting, setExporting] = useState(false);
   const doDelete = useServerFn(deleteContacts);
   const doRecheck = useServerFn(recheckContacts);
   const doCleanup = useServerFn(cleanupContactWebsites);
@@ -106,6 +108,11 @@ function ContactsPage() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
   const [minScore, setMinScore] = useState("0");
+  /** "all" = every batch; otherwise one batch id. */
+  const [jobFilter, setJobFilter] = useState("all");
+  const jobScope = jobFilter === "all" ? {} : { job_id: jobFilter };
+  const { data: jobList } = useQuery({ queryKey: ["jobs"], queryFn: () => fetchJobs() });
+  const selectedJob = ((jobList ?? []) as any[]).find((j) => j.id === jobFilter) ?? null;
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<string[]>([]);
   const [confirm, setConfirm] = useState<null | "selected" | "all">(null);
@@ -137,10 +144,11 @@ function ContactsPage() {
   }
 
   const { data } = useQuery({
-    queryKey: ["contacts", search, status, minScore, page],
+    queryKey: ["contacts", search, status, minScore, jobFilter, page],
     queryFn: () =>
       fetchContacts({
         data: {
+          ...jobScope,
           search,
           status,
           min_score: Number(minScore),
@@ -171,7 +179,7 @@ function ContactsPage() {
       await doDelete({
         data:
           mode === "all"
-            ? { all: true, search, status, min_score: Number(minScore) }
+            ? { all: true, search, status, min_score: Number(minScore), ...jobScope }
             : { ids: selected },
       });
       toast.success(mode === "all" ? "All matching contacts deleted." : `${selected.length} contact(s) deleted.`);
@@ -220,19 +228,24 @@ function ContactsPage() {
     }
   }
 
+  /** Contacts only (no logs), for every batch or the selected one, with the current filters. */
   async function exportCsv() {
-    const res: any = await doExport({ data: { search, status, min_score: Number(minScore) } });
-    if (!res?.csv) {
-      toast.error("Nothing to export yet.");
-      return;
+    setExporting(true);
+    const id = toast.loading("Preparing export…");
+    try {
+      const name = selectedJob ? `${fileSlug(selectedJob.name)}_contacts.csv` : "verified-leads.csv";
+      const count = await downloadContactsCsv(
+        { search, status, min_score: Number(minScore), ...jobScope },
+        name,
+        (message) => toast.loading(message, { id }),
+      );
+      if (count === 0) toast.error("Nothing to export yet.", { id });
+      else toast.success(`Exported ${count.toLocaleString()} contact(s).`, { id });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Export failed.", { id });
+    } finally {
+      setExporting(false);
     }
-    const blob = new Blob([res.csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "verified-leads.csv";
-    a.click();
-    URL.revokeObjectURL(url);
   }
 
   return (
@@ -267,8 +280,9 @@ function ContactsPage() {
           <Button variant="outline" disabled={cleaning || total === 0} onClick={() => void cleanupWebsites()}>
             {cleaning ? "Cleaning…" : "Clean up wrong websites"}
           </Button>
-          <Button onClick={exportCsv}>
-            <Download className="mr-2 h-4 w-4" /> Export verified leads (CSV)
+          <Button onClick={() => void exportCsv()} disabled={exporting}>
+            {exporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}
+            {selectedJob ? "Export this batch (CSV)" : "Export verified leads (CSV)"}
           </Button>
         </div>
       }
@@ -321,6 +335,28 @@ function ContactsPage() {
                 {[0, 1, 2, 3, 4, 5].map((n) => (
                   <SelectItem key={n} value={String(n)}>
                     Confidence ≥ {n}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Select
+              value={jobFilter}
+              onValueChange={(v) => {
+                setPage(0);
+                setSelected([]);
+                setJobFilter(v);
+              }}
+            >
+              <SelectTrigger className="w-64">
+                <SelectValue placeholder="All batches" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All batches</SelectItem>
+                {((jobList ?? []) as any[]).map((j) => (
+                  <SelectItem key={j.id} value={j.id}>
+                    <span className="block max-w-[14rem] truncate">
+                      {j.name} · {new Date(j.created_at).toLocaleDateString()}
+                    </span>
                   </SelectItem>
                 ))}
               </SelectContent>

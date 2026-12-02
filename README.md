@@ -7,7 +7,7 @@ An advanced B2B Open-Source Intelligence (OSINT) and executive contact enrichmen
 - **Automated Enterprise Discovery**: Integrates Donnees Québec open data (REQ) and multi-engine live search to identify registered companies, trade names, official domains, and business addresses.
 - **Executive Contact Extraction**: Mines management and team pages for high-level executives (Présidents, Directeurs Généraux, CEOs, Owners, Founders, Partners) using French and English corporate title heuristics.
 - **Smart Email Synthesis & Verification**:
-  - Automatically synthesizes executive permutations (`first.last@domain`, `flast@domain`, `first@domain`).
+  - Only keeps addresses published on a public page — no `first.last@domain` permutations are generated, and AI-proposed addresses without a public trace are discarded.
   - RFC compliance checks, disposable domain filtering, and live DNS MX resolution.
   - Deep SMTP handshake verification and reverse correlation analysis.
 - **AI-Powered Fallback**: Multi-provider support for Google Gemini, OpenAI, Anthropic Claude, and custom OpenAI-compatible endpoints to extract structured data from unstructured corporate websites.

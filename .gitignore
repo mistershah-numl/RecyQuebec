@@ -51,3 +51,10 @@ __pycache__/
 *.njsproj
 *.sln
 *.sw?
+
+# OSINT worker / runner: run logs and local backups (records + batch logs)
+osint-worker/logs/
+osint-worker/backups/
+backups/
+osint-worker/recyc-worker.zip
+osint-worker/recyc-runner.zip

@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import * as XLSX from "xlsx";
 
 import { AppShell } from "@/components/AppShell";
+import { BatchDownloadMenu } from "@/components/BatchDownloadMenu";
 import { ManualRowsEntry } from "@/components/ManualRowsEntry";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
@@ -48,6 +49,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { AI_FALLBACK_THRESHOLDS, EMPLOYEE_BANDS, OSINT_SOURCES, availableModels, mapRecord, sourceHeaders, type ReqRow, type SavedAiService } from "@/lib/req";
 import { listAiServices } from "@/lib/ai-services.functions";
+import { MAX_IN_APP_PARALLEL_ROWS, PARALLEL_CHOICES } from "@/lib/parallel";
+import { RunnerPanel } from "@/components/RunnerPanel";
 
 export const Route = createFileRoute("/_authenticated/jobs/")({
   head: () => ({
@@ -95,7 +98,6 @@ function JobsPage() {
     facebook: true,
     domainGuess: true,
     deepCrawl: true,
-    patternEmails: true,
     companyStatus: true,
     useAiFallback: true,
     skipOsint: false,
@@ -103,8 +105,14 @@ function JobsPage() {
 
     allowGenericEmail: true,
     countryLock: true,
+    // Off by default: "Direction - <Company>" placeholders only when the user asks.
+    institutionalFallback: false,
+    // 10 = everyone found (the old behaviour), 1 = main contact only
+    contactsPerCompany: 10,
   });
 
+  /** "settings" = use the Settings page value; otherwise a number of rows at the same time. */
+  const [parallelRows, setParallelRows] = useState("settings");
   const [keywords, setKeywords] = useState("");
   const [region, setRegion] = useState("Canada");
   const [customSites, setCustomSites] = useState("");
@@ -277,6 +285,7 @@ function JobsPage() {
           source_headers: fileHeaders,
           targets: {
             ...targets,
+            ...(parallelRows !== "settings" ? { parallelRows: Number(parallelRows) } : {}),
             skippedEmployeeBands: [...skipBands],
             skipUnknownEmployeeBand: skipUnknownBand,
             keywords,
@@ -506,6 +515,51 @@ function JobsPage() {
             </div>
 
             <div className="space-y-2">
+              <Label htmlFor="parallel-rows">Rows processed at the same time</Label>
+              <Select value={parallelRows} onValueChange={setParallelRows}>
+                <SelectTrigger id="parallel-rows" className="w-56">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="settings">
+                    Settings value ({settings?.batch_size ?? settings?.default_batch_size ?? 2})
+                  </SelectItem>
+                  {PARALLEL_CHOICES.map((n) => (
+                    <SelectItem key={n} value={String(n)}>
+                      {n}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Can be changed later on the batch page while it runs. The web app runs at most{" "}
+                {MAX_IN_APP_PARALLEL_ROWS} at once; higher values need the dedicated runner (supercomputer / server).
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="contacts-per-company">Contacts per company</Label>
+              <Select
+                value={String(targets.contactsPerCompany)}
+                onValueChange={(v) => setTargets((t) => ({ ...t, contactsPerCompany: Number(v) }))}
+              >
+                <SelectTrigger id="contacts-per-company" className="w-56">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="1">Single (main contact only)</SelectItem>
+                  <SelectItem value="3">Up to 3</SelectItem>
+                  <SelectItem value="5">Up to 5</SelectItem>
+                  <SelectItem value="10">Multiple (everyone found, up to 10)</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Single keeps one row per company: the best contact. Multiple also saves the other people found at the
+                company (owners, managers), one row each, when they have their own name or email.
+              </p>
+            </div>
+
+            <div className="space-y-2">
               <Label>AI model</Label>
               <Select value={model} onValueChange={setModel}>
                 <SelectTrigger>
@@ -579,7 +633,23 @@ function JobsPage() {
                   <span>
                     Accept company main email
                     <span className="block text-xs text-muted-foreground">
-                      Falls back to info@ / contact@ when no executive email exists
+                      Keeps a published info@ / contact@ mailbox when no executive email exists (never invented)
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-sm">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={targets.institutionalFallback}
+                    onCheckedChange={(v) =>
+                      setTargets((t) => ({ ...t, institutionalFallback: Boolean(v) }))
+                    }
+                  />
+                  <span>
+                    Institutional fallback
+                    <span className="block text-xs text-muted-foreground">
+                      When no named person is found, save the company as &ldquo;Direction - Company&rdquo; so it stays
+                      contactable by phone / published mailbox. Never creates an email address.
                     </span>
                   </span>
                 </label>
@@ -742,6 +812,7 @@ function JobsPage() {
                       <Badge variant={job.status === "completed" ? "secondary" : "default"}>
                         {job.status}
                       </Badge>
+                      <BatchDownloadMenu job={job} variant="icon" />
                       <button
                         aria-label="Delete batch"
                         className="text-muted-foreground hover:text-destructive"
@@ -764,6 +835,7 @@ function JobsPage() {
           </CardContent>
         </Card>
       </div>
+      <RunnerPanel />
       <AlertDialog open={dupes !== null} onOpenChange={(o) => !o && setDupes(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>

@@ -15,8 +15,8 @@
 //    inboxes, computes confidence (0-5), and records provenance metadata.
 // ============================================================================
 import { buildReferences, collectiveScore, getEvidenceRubric, scoreLabel } from "./domain-authority";
-import { addressFromSourceRow, activityFromSourceRow, tradeNamesFromSourceRow, cleanCompanyName } from "./req";
-import { emailPatterns, cleanPersonName, isValidPersonName, isInstitutionalName, type Evidence } from "./osint.server";
+import { addressFromSourceRow, activityFromSourceRow, tradeNamesFromSourceRow, cleanCompanyName, cityFromSourceRow } from "./req";
+import { cleanPersonName, isValidPersonName, isInstitutionalName, type Evidence } from "./osint.server";
 import {
   guardRow,
   sharedDomainAllowed,
@@ -27,11 +27,12 @@ import {
   emailMatchesCompany,
   cleanDomain,
 } from "./domain-guard";
+import { MAX_IN_APP_PARALLEL_ROWS, RUNNER_ONLINE_WINDOW_MS } from "./parallel";
 
 const DEFAULT_BATCH_SIZE = 2; // system default: one bounded concurrent wave per invocation
 export const MIN_BATCH_SIZE = 1;
-export const MAX_BATCH_SIZE = 25;
-const MAX_ROW_ATTEMPTS = 5;
+export const MAX_BATCH_SIZE = MAX_IN_APP_PARALLEL_ROWS; // 25
+export const MAX_ROW_ATTEMPTS = 5;
 
 type AnySupabase = {
   from: (t: string) => any;
@@ -210,8 +211,11 @@ a business email address, and a senior person (owner, president, CEO, general ma
 their title, when you know them.
 Rules:
 - Report facts you actually recall for THIS exact company in this exact city. Do not fabricate.
+- NEVER construct, guess or derive an email address (no first.last@domain, no info@domain
+  "because the domain exists"). Only return an email you have actually seen published for this
+  company; otherwise return null. Addresses that cannot be found on a public page are discarded.
 - A generic company mailbox (info@, contact@, ventes@ on the company's OWN domain) is a good
-  answer when you know the domain and no named mailbox is public — say so in "source".
+  answer only when you have seen it published and no named mailbox is public — say so in "source".
 - Phone: Canadian format, e.g. 514-371-9485. Address: full street, city, province, postal code.
 - Never return a mailbox, domain or phone belonging to a marketplace, hosting provider,
   directory or unrelated business (amazon.com, google.com, wix, shopify, godaddy…).
@@ -600,7 +604,22 @@ export type EnrichTargets = {
   facebook?: boolean;
   domainGuess?: boolean;
   deepCrawl?: boolean;
+  /**
+   * Deprecated and ignored: email addresses are never generated from names.
+   * Kept so the targets of older batches still type-check.
+   */
   patternEmails?: boolean;
+  /**
+   * When no named person is found, label the record "Direction - <Company>"
+   * (title "Direction / Contact Institutionnel"). Off unless the user ticks it.
+   * It only sets the contact label — it never creates an email address.
+   */
+  institutionalFallback?: boolean;
+  /**
+   * Most contacts saved per company: 1 = only the main contact, more = also the other
+   * people found there, one row each. Missing (older batches) = 10, as before.
+   */
+  contactsPerCompany?: number;
   registry?: boolean;
   directories?: boolean;
   address?: boolean;
@@ -757,6 +776,30 @@ function looksPersonal(email: string, people: { name: string }[]): boolean {
   return /^[a-z]{2,}[._-][a-z]{2,}$/.test(local);
 }
 
+/**
+ * Who goes next to the chosen email. A person whose name is in the address wins;
+ * a first.last address with nobody matching gets that name (frederic.mireault@ is
+ * not "Camille L."); otherwise the main contact as before.
+ */
+function personForEmail<P extends { name: string; title?: string | null }>(
+  email: string | null,
+  people: P[],
+  fallback: P | null,
+): P | { name: string; title: string | null } | null {
+  if (!email) return fallback;
+  const match = people.find((p) => emailMatchesPerson(email, p));
+  if (match) return match;
+  const local = (email.split("@")[0] ?? "").toLowerCase();
+  const m = /^([a-z]{2,})[._-]([a-z]{2,})$/.exec(local);
+  const DEPT =
+    /^(?:info|contact|admin|sales|support|service|services|ventes|vente|bureau|reception|accueil|hello|office|comptabilite|accounting|commande|commandes|orders|web|team|equipe|rh|hr|marketing|direction|general|clients?|client|soumission|estimating|estimation|projets?|achats?|facturation|billing|emploi|jobs|careers?|media|presse|quebec|montreal|laval|canada|no|noreply|reply)$/;
+  if (m && !DEPT.test(m[1]!) && !DEPT.test(m[2]!) && !ROLE_LOCAL.test(m[1]!) && !ROLE_LOCAL.test(m[2]!)) {
+    const cap = (x: string) => x[0]!.toUpperCase() + x.slice(1);
+    return { name: `${cap(m[1]!)} ${cap(m[2]!)}`, title: null };
+  }
+  return fallback;
+}
+
 /** Strictly checks whether an email address actually matches a specific person's name. */
 function emailMatchesPerson(email: string, person: { name: string }): boolean {
   const local = (email.split("@")[0] ?? "").toLowerCase();
@@ -855,8 +898,8 @@ function buildAdditionalExecutives(
   primaryName: string | null,
   primaryEmail: string | null,
   assessedEmails: { email: string; status: any; confidence: number }[],
-  domain: string | null,
-  companyPhone: string | null,
+  _domain: string | null,
+  _companyPhone: string | null,
 ): AdditionalExecutive[] {
   // Track names and emails to avoid duplicates within this company
   const seenNames = new Set<string>();
@@ -882,8 +925,16 @@ function buildAdditionalExecutives(
     // 1. Direct email from person card (e.g. from DOM card extraction)
     if (person.email && !seenEmails.has(person.email.toLowerCase())) {
       email = person.email.toLowerCase();
-      status = "Verified";
-      confidence = 4;
+      const checked = assessedEmails.find((a) => a.email && a.email.toLowerCase() === email);
+      if (checked && checked.status === "Invalid") {
+        email = null;
+      } else if (checked) {
+        status = checked.status;
+        confidence = checked.confidence;
+      } else {
+        status = "Verified";
+        confidence = 4;
+      }
     }
 
     // 2. Check assessed emails that specifically match this person's name
@@ -902,18 +953,10 @@ function buildAdditionalExecutives(
       }
     }
 
-    // 3. Pattern candidate generation if domain exists and has MX
-    if (!email && domain) {
-      const pats = emailPatterns(cleanName, domain);
-      const unusedPat = pats.find((p) => !seenEmails.has(p.toLowerCase()));
-      if (unusedPat) {
-        email = unusedPat.toLowerCase();
-        status = "MX Verified";
-        confidence = 3;
-      }
-    }
+    // No step 3: the system never builds an address from a name (first.last@domain).
+    // An executive without a published mailbox is simply not stored as an extra row.
 
-    // Only add this executive if they have a unique email (personal or pattern-generated)
+    // Only add this executive if they have a unique, publicly found email.
     // Never replicate the same email or company phone across multiple contacts
     if (email && !seenEmails.has(email.toLowerCase())) {
       seenEmails.add(email.toLowerCase());
@@ -932,7 +975,7 @@ function buildAdditionalExecutives(
 }
 
 export async function enrichCompany(
-  row: {
+  rowIn: {
     company_name: string;
     city: string | null;
     postal_code: string | null;
@@ -945,6 +988,8 @@ export async function enrichCompany(
   onStep: StepLogger = async () => {},
   signal?: AbortSignal,
 ): Promise<EnrichResult> {
+  // Rows uploaded before their city column was recognised get it from the stored source row.
+  const row = { ...rowIn, city: rowIn.city ?? cityFromSourceRow(rowIn.source_row ?? {}) };
   const clean = cleanCompanyName(row.company_name);
   const inputAddress = addressFromSourceRow(row.source_row ?? {});
   const inputActivity = activityFromSourceRow(row.source_row ?? {});
@@ -1001,7 +1046,9 @@ export async function enrichCompany(
         facebook: targets.facebook,
         domainGuess: targets.domainGuess,
         deepCrawl: targets.deepCrawl,
-        patternEmails: targets.patternEmails,
+        // Never guess addresses from names, whatever older batch settings say.
+        patternEmails: false,
+        institutionalFallback: targets.institutionalFallback === true,
         keywords: targets.keywords,
         region: targets.region,
         countryLock: targets.countryLock,
@@ -1112,6 +1159,7 @@ export async function enrichCompany(
   // and template dummy placeholders (nom@exemple.com, support@securityeye.com…)
   const scrapedEmails = evidence.emails.filter((e) => {
     if (DUMMY_EMAIL_PATTERNS.test(e)) return false;
+    if (/^(?:site-firewall|firewall|abuse|postmaster|hostmaster|mailer-daemon|dmca)@/i.test(e)) return false;
     const at = e.split("@");
     if (at.length !== 2) return false;
     const d = cleanDomain(at[1]) || (at[1]?.toLowerCase() ?? "");
@@ -1146,15 +1194,9 @@ export async function enrichCompany(
   for (const e of scrapedEmails) {
     if (e !== ownDomainEmail) raw.push({ email: e, origin: "web", source: "Public web / directory / social" });
   }
-  if (targets.patternEmails !== false) {
-    for (const c of evidence.patternCandidates.slice(0, 4))
-      raw.push({ email: c, origin: "pattern", source: `Name pattern on ${evidence.domain}` });
-  }
-
-  if (targets.allowGenericEmail !== false) {
-    for (const g of evidence.genericCandidates.slice(0, 2))
-      raw.push({ email: g, origin: "generic", source: `Company mailbox on ${evidence.domain}` });
-  }
+  // Only addresses actually published somewhere are candidates. Name patterns
+  // (first.last@domain) and assumed mailboxes (info@ / contact@domain) are never
+  // generated: a published info@ / contact@ is already among the scraped emails.
 
   // Executive-first ordering: named-person mailboxes and company-branded mailboxes
   // are prioritized over generic catchalls, while third-party vendors are excluded.
@@ -1272,8 +1314,7 @@ export async function enrichCompany(
   }
 
   const aiMinScore = Math.max(0, Math.min(5, Number(targets.aiFallbackMinScore ?? 0) || 0));
-  const chosenPerson =
-    (best ? evidence.people.find((p) => looksPersonal(best.cand.email, [p])) : null) ?? person;
+  const chosenPerson = personForEmail(best?.cand.email ?? null, evidence.people, person);
   const hasExecutive = Boolean(chosenPerson?.name);
 
   // If OSINT only found a generic department mailbox (info@, contact@) without a named executive,
@@ -1343,8 +1384,7 @@ export async function enrichCompany(
   if (targets.useAiFallback === false) {
     await onStep("AI fallback disabled — returning OSINT-only result", "warn");
     const mx = evidence.domain ? await hasMx(evidence.domain, signal) : false;
-    const chosenPerson =
-      (best ? evidence.people.find((p) => looksPersonal(best.cand.email, [p])) : null) ?? person;
+    const chosenPerson = personForEmail(best?.cand.email ?? null, evidence.people, person);
     const primaryEmail = best?.cand.email ?? null;
 
     const additional_executives = buildAdditionalExecutives(
@@ -1480,16 +1520,27 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
     return typeof v === "string" && v.trim() ? v.trim() : null;
   };
 
+  // Every text this row has actually seen on public pages. An address the AI
+  // returns is only kept when it is literally published in one of them (or
+  // later confirmed by the reverse lookup) — the system never invents emails.
+  const publishedText = [...corpus, ...liveSnippets, ...mapLines].join("\n").toLowerCase();
+  const isPublished = (addr: string | null | undefined) =>
+    Boolean(addr && publishedText.includes(addr.toLowerCase()));
+
   const aiPeopleRaw = Array.isArray(ai["people"]) ? (ai["people"] as any[]) : [];
   for (const ap of aiPeopleRaw) {
     if (ap && typeof ap.name === "string" && ap.name.trim()) {
       const cleanName = cleanPersonName(ap.name);
-      if (isValidPersonName(cleanName)) {
+      if (isValidPersonName(cleanName) && !isInstitutionalName(cleanName)) {
         if (!evidence.people.some((ep) => ep.name.toLowerCase() === cleanName.toLowerCase())) {
+          const apEmail = typeof ap.email === "string" ? ap.email.trim().toLowerCase() : "";
+          if (apEmail && !isPublished(apEmail)) {
+            await onStep(`AI listed ${apEmail} for ${cleanName}, but no scraped page publishes it — address discarded`, "warn");
+          }
           evidence.people.push({
             name: cleanName,
             title: typeof ap.title === "string" ? ap.title.trim() : "Executive",
-            email: typeof ap.email === "string" ? ap.email.trim() : undefined,
+            email: apEmail && isPublished(apEmail) ? apEmail : undefined,
             phone: typeof ap.phone === "string" ? ap.phone.trim() : undefined,
           });
         }
@@ -1523,12 +1574,21 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
     if (siteFound?.emails.length && (!aiEmail || !siteFound.emails.includes(aiEmail))) aiEmail = siteFound.emails[0]!;
   }
   const siteConfirmsAi = Boolean(siteFound?.pages);
-  const email = scrapedEmail || aiEmail || best?.cand.email || null;
+  let email = scrapedEmail || aiEmail || best?.cand.email || null;
+  /** True when the address exists only because the AI said so (no page publishes it). */
+  const aiOnly = Boolean(
+    email &&
+      email === aiEmail &&
+      email !== scrapedEmail &&
+      !siteFound?.emails.includes(email) &&
+      !isPublished(email),
+  );
+  let aiEmailDiscarded = false;
 
   // The company's own domain is only what OSINT or the model asserted — never
   // the domain of the proposed mailbox, which would self-confirm any address.
   const companyDomain = evidence.domain || (isVendorDomain(aiDomain) || !(siteConfirmsAi || aiDomain) ? null : aiDomain);
-  const domain = companyDomain || (email?.includes("@") ? email.split("@")[1]! : null);
+  let domain = companyDomain || (email?.includes("@") ? email.split("@")[1]! : null);
 
   let verification: EnrichResult["verification_status"] = "Unverified";
   let confidence = 0;
@@ -1546,7 +1606,7 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
       const assessment = await assessEmail(email, {
         ...baseCtx,
         companyDomain,
-        origin: email === aiEmail && email !== scrapedEmail && !siteFound?.emails.includes(email) ? "ai" : "web",
+        origin: aiOnly ? "ai" : "web",
       }, signal);
       verification = assessment.status;
       confidence = assessment.confidence;
@@ -1565,25 +1625,41 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
             confidence = Math.min(5, confidence + (rev.confirmations >= 2 ? 2 : 1));
             verification = "Verified";
             await onStep(`Reverse check confirmed AI email via ${rev.sources.join(", ") || "web search"}`, "success");
+          } else if (aiOnly) {
+            // The AI named an address that no public page shows for this company:
+            // it may be invented, so it is never saved.
+            aiEmailDiscarded = true;
+            await onStep(
+              rev.conflicting
+                ? `AI email ${email} is only published for other businesses — discarded`
+                : `AI email ${email} is not published on any page found for this company — discarded (emails are never generated)`,
+              "warn",
+            );
           } else if (rev.conflicting) {
             confidence = Math.max(0, confidence - 2);
             verification = "Unverified";
             await onStep("Reverse check: AI email is used by other businesses — downgraded", "warn");
-          } else if (email === aiEmail && email !== scrapedEmail && !siteFound?.emails.includes(email)) {
-            // AI-proposed address with no independent web trace: keep it, but never
-            // present it as verified or high-confidence.
-            confidence = Math.min(confidence, 2);
-            verification = "Unverified";
-            await onStep("Reverse check: no public page links the AI email to this company — kept as unverified", "warn");
           } else {
             await onStep("Reverse check: no public page links this email to this company", "warn");
           }
         } catch {
-          /* best effort */
+          if (aiOnly) {
+            aiEmailDiscarded = true;
+            await onStep(`AI email ${email} could not be confirmed on any public page — discarded`, "warn");
+          }
         }
       }
     }
 
+    if (aiEmailDiscarded) {
+      // Do not keep a website that only came from the discarded address either.
+      if (!companyDomain) domain = null;
+      email = null;
+      verification = "Unverified";
+      emailType = "unknown";
+      confidence = domain ? ((await hasMx(domain, signal)) ? 1 : 0) : 0;
+      details = { ...details, discarded_ai_email: true, reasons: ["AI-proposed email discarded: not published on any public page"] };
+    }
   } else if (domain) {
     const mx = await hasMx(domain, signal);
     confidence = mx ? 1 : 0;
@@ -1634,8 +1710,561 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
 
 
 
+/**
+ * Errors that will not go away by retrying (bad data, constraint, missing
+ * column…). Everything else — timeouts, connection resets, 5xx from the API
+ * gateway under load — is retried with a short backoff.
+ */
+export function isPermanentDbError(error: any): boolean {
+  const code = String(error?.code ?? "");
+  return /^(22|23|42)/.test(code) || code === "PGRST204" || code === "PGRST116";
+}
+
+/**
+ * Runs a Supabase write and retries transient failures, so a busy database
+ * delays a save instead of silently losing it.
+ */
+export async function writeWithRetry(
+  op: () => PromiseLike<{ error: any }>,
+  attempts = 4,
+): Promise<{ error: any }> {
+  let last: { error: any } = { error: null };
+  for (let i = 0; i < attempts; i++) {
+    try {
+      last = await op();
+    } catch (err) {
+      last = { error: err };
+    }
+    if (!last.error || isPermanentDbError(last.error)) return last;
+    await new Promise((r) => setTimeout(r, 400 * 2 ** i));
+  }
+  return last;
+}
+
 async function log(db: AnySupabase, jobId: string, userId: string, message: string, level = "info") {
-  await db.from("job_logs").insert({ job_id: jobId, user_id: userId, message, level });
+  await writeWithRetry(() => db.from("job_logs").insert({ job_id: jobId, user_id: userId, message, level }), 3);
+}
+
+/**
+ * Web-app mode: collects a wave's log lines and inserts them in bulk every
+ * ~2 s (and once more at the end) instead of one database write per line.
+ * Every line keeps the exact time it was written, so the batch page and the
+ * TXT export show the same order as before — at ~1/20th of the writes.
+ */
+function createBufferedJobLog(db: AnySupabase, jobId: string, userId: string, flushMs = 2000) {
+  const pending: { job_id: string; user_id: string; message: string; level: string; created_at: string }[] = [];
+  let flushing: Promise<void> | null = null;
+  const flush = (): Promise<void> => {
+    if (flushing) return flushing;
+    flushing = (async () => {
+      while (pending.length) {
+        const chunk = pending.slice(0, 500);
+        const { error } = await writeWithRetry(() => db.from("job_logs").insert(chunk), 4);
+        if (error && !isPermanentDbError(error)) break; // keep the lines for the next flush
+        pending.splice(0, chunk.length);
+      }
+    })().finally(() => {
+      flushing = null;
+    });
+    return flushing;
+  };
+  const timer = setInterval(() => void flush(), flushMs);
+  return {
+    write(message: string, level: string) {
+      pending.push({ job_id: jobId, user_id: userId, message, level, created_at: new Date().toISOString() });
+      if (pending.length >= 400) void flush();
+    },
+    async close() {
+      clearInterval(timer);
+      await flush().catch(() => undefined);
+      if (pending.length) await flush().catch(() => undefined);
+    },
+  };
+}
+
+export type RowOutcome = { valid: boolean; failed: boolean; blocked?: string };
+
+export type RowRunContext = {
+  db: AnySupabase;
+  job: any;
+  keys: Record<string, string | null>;
+  rowTimeoutSeconds: number;
+  /**
+   * Where the row's log lines go. Default (in-app): one job_logs insert per
+   * line. The dedicated runner passes a buffered writer that inserts in bulk.
+   */
+  writeLog?: (message: string, level: string) => Promise<void> | void;
+  /**
+   * True when the caller refreshes heartbeat_at itself (the runner does one
+   * bulk update for every in-flight row), so the row writes none.
+   */
+  externalHeartbeat?: boolean;
+};
+
+/**
+ * Enriches, guards and saves ONE claimed job_row. Shared by the in-app batch
+ * processor (processJobBatch) and the dedicated runner (scripts/batch-runner.ts),
+ * so both produce exactly the same contacts and the same per-record log lines.
+ */
+export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<RowOutcome> {
+  const { db, job, keys, rowTimeoutSeconds } = ctx;
+  const jobId: string = job.id;
+  const emit = async (message: string, level = "info") => {
+    if (ctx.writeLog) await ctx.writeLog(message, level);
+    else await log(db, jobId, job.user_id, message, level);
+  };
+  const label = `[${row.row_index + 1}] ${cleanCompanyName(row.company_name)}`;
+  // The 15 s interval below already keeps the row alive; per-step heartbeats
+  // are throttled so a record costs one write per log line instead of two.
+  let lastBeat = 0;
+  const step: StepLogger = async (message, level = "info") => {
+    const nowMs = Date.now();
+    if (!ctx.externalHeartbeat && nowMs - lastBeat >= 10_000) {
+      lastBeat = nowMs;
+      await db.from("job_rows").update({ heartbeat_at: new Date(nowMs).toISOString() }).eq("id", row.id);
+    }
+    await emit(`${label} · ${message}`, level);
+  };
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const abortController = new AbortController();
+  const heartbeatHandle = ctx.externalHeartbeat
+    ? undefined
+    : setInterval(() => {
+        void db.from("job_rows").update({ heartbeat_at: new Date().toISOString() }).eq("id", row.id);
+      }, 15_000);
+  try {
+    await step(`Record picked up from queue · attempt ${row.attempts}/${MAX_ROW_ATTEMPTS} · deadline ${rowTimeoutSeconds}s`);
+    const timeout = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        abortController.abort();
+        reject(new Error(`Company deadline exceeded after ${rowTimeoutSeconds}s`));
+      }, rowTimeoutSeconds * 1000);
+    });
+    const result = await Promise.race([
+      enrichCompany(row, job.model, keys, job.targets ?? {}, step, abortController.signal),
+      timeout,
+    ]);
+
+    // ---- Institutional fallback (user-controlled, off by default) ------
+    // A "Direction - <Company>" label is never invented unless the batch
+    // asked for it, and it never comes with a generated email.
+    const institutionalOn = (job.targets as EnrichTargets | null)?.institutionalFallback === true;
+    if (result.executive_name && isInstitutionalName(result.executive_name) && !institutionalOn) {
+      await step(`Removed placeholder contact "${result.executive_name}" (institutional fallback is off for this batch)`);
+      result.executive_name = null;
+      result.title = null;
+    }
+    if (result.additional_executives?.length && !institutionalOn) {
+      result.additional_executives = result.additional_executives.filter((e) => !isInstitutionalName(e.name));
+    }
+    if (institutionalOn && !result.executive_name && (result.domain || result.phone || result.email)) {
+      result.executive_name = `Direction - ${cleanCompanyName(row.company_name)}`;
+      result.title = "Direction / Contact Institutionnel";
+      await step(
+        `Institutional fallback: no named person found — saved as "${result.executive_name}" (label only, no email generated)`,
+      );
+    }
+
+    // ---- Website / email post-processing guard ------------------------
+    {
+      const g = guardRow({ company_name: row.company_name, domain: result.domain, email: result.email });
+      for (const n of g.notes) await step(n, "warn");
+      let currentEmail = g.email;
+
+      if (result.email && !currentEmail) {
+        // The top candidate was rejected by guardRow (e.g. third-party platform).
+        // Fall back to the next best candidate from alternate_emails!
+        const alternates =
+          (result.verification_details?.["alternate_emails"] as {
+            email: string;
+            status: any;
+            confidence: number;
+          }[]) ?? [];
+        let fallbackFound = false;
+        for (const alt of alternates) {
+          const altGuard = guardRow({ company_name: row.company_name, domain: g.domain, email: alt.email });
+          if (altGuard.email) {
+            await step(
+              `Primary address was filtered by guard; falling back to alternative: ${altGuard.email} (${alt.status} · score ${alt.confidence}/5)`,
+              "info",
+            );
+            currentEmail = altGuard.email;
+            result.verification_status = alt.status;
+            result.confidence = alt.confidence;
+            g.freeMail = altGuard.freeMail;
+            fallbackFound = true;
+            break;
+          }
+        }
+        if (!fallbackFound) {
+          result.verification_status = "Unverified";
+          result.confidence = Math.min(result.confidence, 1);
+        }
+      }
+
+      result.domain = g.domain;
+      result.email = currentEmail;
+
+      if (g.freeMail && result.email) {
+        const matchesBiz = Boolean(
+          (row.company_name && emailMatchesCompany(result.email, row.company_name)) ||
+            (result.executive_name && looksPersonal(result.email, [{ name: result.executive_name }])),
+        );
+        // If the mailbox directly matches the Quebec company name or executive, allow full confidence
+        if (!matchesBiz) {
+          result.confidence = Math.min(result.confidence, 3);
+        }
+        result.verification_details = {
+          ...(result.verification_details ?? {}),
+          free_mail_contact: true,
+          company_name_match: matchesBiz,
+        };
+      }
+      if (result.domain) {
+        const { data: sameSite } = await db
+          .from("contacts")
+          .select("company_name, phone")
+          .eq("user_id", job.user_id)
+          .eq("domain", result.domain)
+          .neq("company_name", row.company_name)
+          .limit(20);
+        if (sameSite?.length && !sharedDomainAllowed(result.domain, row.company_name, sameSite, result.phone)) {
+          await step(
+            `${result.domain} is already used by "${sameSite[0]!.company_name}" and matches neither company — dropped`,
+            "warn",
+          );
+          const dropped = result.domain;
+          result.verification_details = { ...(result.verification_details ?? {}), duplicate_domain: dropped };
+          result.domain = null;
+          if (result.email?.endsWith(`@${dropped}`)) {
+            result.email = null;
+            result.verification_status = "Unverified";
+            result.confidence = Math.min(result.confidence, 1);
+          }
+        }
+      }
+    }
+
+    // ---- Cross-row duplicate guard ------------------------------------
+    // The same shared mailbox / switchboard often shows up for many
+    // companies (mall directories, franchise pages, web agencies). Keep it
+    // only for the first company it was proven for.
+    if (result.email) {
+      const { data: dupe } = await db
+        .from("contacts")
+        .select("company_name, email")
+        .eq("user_id", job.user_id)
+        .eq("email", result.email)
+        .neq("company_name", row.company_name)
+        .limit(1);
+      const other = dupe?.[0];
+      if (other) {
+        await step(
+          `${result.email} is already recorded for "${other.company_name}" — dropped as a shared/duplicate mailbox`,
+          "warn",
+        );
+        result.verification_details = {
+          ...(result.verification_details ?? {}),
+          duplicate_of: other.company_name,
+          duplicate_email: result.email,
+        };
+        result.email = null;
+        result.verification_status = "Unverified";
+        result.confidence = Math.min(result.confidence, 1);
+      }
+    }
+    if (result.phone) {
+      const { data: dupePhone } = await db
+        .from("contacts")
+        .select("company_name, phone")
+        .eq("user_id", job.user_id)
+        .eq("phone", result.phone)
+        .neq("company_name", row.company_name)
+        .limit(1);
+      const otherPhone = dupePhone?.[0];
+      if (otherPhone) {
+        await step(
+          `Phone ${result.phone} already belongs to "${otherPhone.company_name}" — dropped as duplicate`,
+          "warn",
+        );
+        result.verification_details = {
+          ...(result.verification_details ?? {}),
+          duplicate_phone_of: otherPhone.company_name,
+          duplicate_phone: result.phone,
+        };
+        result.phone = null;
+      }
+    }
+
+    const { error: saveError } = await writeWithRetry(() => db.from("contacts").insert({
+      user_id: job.user_id,
+      job_id: jobId,
+      neq: row.neq,
+      company_name: row.company_name,
+      city: row.city,
+      postal_code: row.postal_code,
+      source_row: (row as { source_row?: Record<string, string> }).source_row ?? {},
+
+      executive_name: result.executive_name,
+      title: result.title,
+      email: result.email,
+      phone: result.phone,
+      domain: result.domain,
+      verification_status: result.verification_status,
+      confidence: result.confidence,
+      source: result.source,
+      address: result.address,
+      linkedin_url: result.linkedin_url,
+      facebook_url: result.facebook_url,
+      registry_url: result.registry_url,
+      company_status: result.company_status,
+      email_type: result.email_type,
+      verification_details: result.verification_details,
+    }));
+    if (saveError) {
+      // Throwing re-queues the row (up to the retry limit) instead of
+      // marking it done with nothing saved.
+      throw new Error(`Database could not save this record: ${saveError.message ?? String(saveError)}`);
+    }
+
+    // Store separate rows for any additional leadership executives discovered
+    // Only when they have unique contact info (not just replications of the primary)
+    const perCompanyRaw = Number((job.targets as EnrichTargets | null)?.contactsPerCompany);
+    const contactsPerCompany = Number.isFinite(perCompanyRaw) && perCompanyRaw >= 1 ? Math.floor(perCompanyRaw) : 10;
+    if (contactsPerCompany <= 1 && result.additional_executives?.length) {
+      await step(
+        `Single contact per company: ${result.additional_executives.length} other person(s) found but not saved`,
+      );
+    }
+    if (contactsPerCompany > 1 && result.additional_executives && result.additional_executives.length > 0) {
+      let extraSaved = 0;
+      const seenEmailsForThisCompany = new Set<string>();
+      // Track emails already stored for this company in this batch
+      if (result.email) seenEmailsForThisCompany.add(result.email.toLowerCase());
+
+      for (const exec of result.additional_executives.slice(0, 10)) {
+        if (extraSaved >= contactsPerCompany - 1) break;
+        if (!exec.name) continue;
+        if (exec.name.trim().toLowerCase() === (result.executive_name ?? "").trim().toLowerCase()) continue;
+
+        // Skip if this executive has an email that's already used by another contact in this company
+        if (exec.email && seenEmailsForThisCompany.has(exec.email.toLowerCase())) {
+          await step(
+            `Skipping ${exec.name} - email ${exec.email} already assigned to another contact at ${row.company_name}`,
+            "info",
+          );
+          continue;
+        }
+
+        // Skip duplicate email across rows - same guard check as primary
+        if (exec.email) {
+          const { data: dupe } = await db
+            .from("contacts")
+            .select("company_name, email")
+            .eq("user_id", job.user_id)
+            .eq("email", exec.email)
+            .neq("company_name", row.company_name)
+            .limit(1);
+          const other = dupe?.[0];
+          if (other) {
+            await step(
+              `Skipping ${exec.name} - email ${exec.email} already exists for "${other.company_name}" (cross-company duplicate)`,
+              "info",
+            );
+            continue;
+          }
+        }
+
+        // Skip duplicate phone across rows
+        if (exec.phone) {
+          const { data: dupePhone } = await db
+            .from("contacts")
+            .select("company_name, phone")
+            .eq("user_id", job.user_id)
+            .eq("phone", exec.phone)
+            .neq("company_name", row.company_name)
+            .limit(1);
+          const otherPhone = dupePhone?.[0];
+          if (otherPhone) {
+            await step(
+              `Skipping ${exec.name} - phone ${exec.phone} already exists for "${otherPhone.company_name}" (cross-company duplicate)`,
+              "info",
+            );
+            continue;
+          }
+        }
+
+        if (exec.email) seenEmailsForThisCompany.add(exec.email.toLowerCase());
+
+        const { error: execSaveError } = await writeWithRetry(() => db.from("contacts").insert({
+          user_id: job.user_id,
+          job_id: jobId,
+          neq: row.neq,
+          company_name: row.company_name,
+          city: row.city,
+          postal_code: row.postal_code,
+          source_row: (row as { source_row?: Record<string, string> }).source_row ?? {},
+          executive_name: exec.name,
+          title: exec.title || result.title,
+          email: exec.email,
+          phone: exec.phone || null,
+          domain: result.domain,
+          verification_status: exec.status,
+          confidence: exec.confidence,
+          source: `${result.source} (Executive leadership)`,
+          address: result.address,
+          linkedin_url: result.linkedin_url,
+          facebook_url: result.facebook_url,
+          registry_url: result.registry_url,
+          company_status: result.company_status,
+          email_type: exec.email
+            ? looksPersonal(exec.email, [{ name: exec.name }])
+              ? "executive"
+              : "company"
+            : "unknown",
+          verification_details: {
+            ...(result.verification_details ?? {}),
+            role_type: "leadership_team",
+            primary_executive: result.executive_name,
+          },
+        }));
+        if (execSaveError) {
+          await step(`Could not save executive ${exec.name}: ${execSaveError.message ?? String(execSaveError)}`, "warn");
+          continue;
+        }
+        extraSaved++;
+      }
+      if (extraSaved > 0) {
+        await step(
+          `Stored ${extraSaved} additional leadership executive row(s) for ${row.company_name}`,
+          "info",
+        );
+      }
+    }
+
+    await writeWithRetry(() =>
+      db
+        .from("job_rows")
+        .update({ status: "done", processed_at: new Date().toISOString(), error: null, heartbeat_at: new Date().toISOString() })
+        .eq("id", row.id),
+    );
+    await step(
+      `Saved → ${result.email ?? "no email"} · ${result.verification_status} · score ${result.confidence}/5`,
+      result.verification_status === "Verified" || result.verification_status === "MX Verified"
+        ? "success"
+        : "warn",
+    );
+
+    return { valid: result.verification_status === "Verified" || result.verification_status === "MX Verified", failed: false };
+  } catch (err) {
+    if (err instanceof BlockedError) {
+      await db.from("job_rows").update({ status: "queued", claimed_at: null, heartbeat_at: null }).eq("id", row.id);
+      const paused = err.status === 429 ? "rate_limited" : "blocked";
+      await db
+        .from("batch_jobs")
+        .update({
+          status: "paused",
+          paused_reason: paused,
+          error: err.message,
+          lease_until: null,
+        })
+        .eq("id", jobId);
+      await emit(`Paused: ${err.message}`, "error");
+      return { valid: false, failed: false, blocked: paused };
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    const failed = (row.attempts ?? 1) >= MAX_ROW_ATTEMPTS;
+    await writeWithRetry(() =>
+      db
+        .from("job_rows")
+        .update({
+          status: failed ? "failed" : "queued",
+          error: message,
+          claimed_at: null,
+          heartbeat_at: null,
+          ...(failed ? { processed_at: new Date().toISOString() } : {}),
+        })
+        .eq("id", row.id),
+    );
+    await emit(
+      `${label} · ${message}${failed ? " · retry limit reached" : " · queued for automatic retry"}`,
+      failed ? "error" : "warn",
+    );
+    return { valid: false, failed };
+  } finally {
+    if (heartbeatHandle) clearInterval(heartbeatHandle);
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+  }
+}
+
+/**
+ * Rows processed at the same time for a job. The per-batch value chosen in
+ * the front end (targets.parallelRows) wins; otherwise the Settings page value
+ * (user_settings.batch_size); otherwise the system default.
+ */
+export function resolveParallelRows(job: any, settings: any, cap: number): number {
+  const perBatch = Number((job?.targets as { parallelRows?: unknown } | null)?.parallelRows);
+  const fromSettings = Number((settings as { batch_size?: number | null } | null)?.batch_size ?? DEFAULT_BATCH_SIZE);
+  const wanted = Number.isInteger(perBatch) && perBatch >= 1 ? perBatch : fromSettings || DEFAULT_BATCH_SIZE;
+  return Math.min(cap, Math.max(MIN_BATCH_SIZE, wanted));
+}
+
+/** Per-company deadline from the user's settings (same rule as before). */
+export function resolveRowTimeoutSeconds(settings: any): number {
+  const rawTimeout = Number(settings?.row_timeout_seconds);
+  return Math.min(3600, Math.max(30, Number.isFinite(rawTimeout) && rawTimeout >= 180 ? rawTimeout : 240));
+}
+
+/** AI provider credentials of a user, in the shape enrichCompany expects. */
+export async function loadProviderKeys(
+  db: AnySupabase,
+  userId: string,
+  settings: any,
+): Promise<Record<string, string | null>> {
+  const keys = {
+    gemini_key: settings?.gemini_key ?? null,
+    perplexity_key: settings?.perplexity_key ?? null,
+    openai_key: settings?.openai_key ?? null,
+    anthropic_key: settings?.anthropic_key ?? null,
+    custom_ai_key: (settings as Record<string, string | null> | null)?.["custom_ai_key"] ?? null,
+    custom_ai_base_url: (settings as Record<string, string | null> | null)?.["custom_ai_base_url"] ?? null,
+  } as Record<string, string | null>;
+
+  // Credentials of every OpenAI-compatible service the user saved.
+  const { data: savedServices } = await db.from("ai_services").select("id, base_url, api_key").eq("user_id", userId);
+  for (const svc of (savedServices ?? []) as { id: string; base_url: string; api_key: string }[]) {
+    keys[`svc:${svc.id}:url`] = svc.base_url;
+    keys[`svc:${svc.id}:key`] = svc.api_key;
+  }
+  return keys;
+}
+
+const runnerCache = new Map<string, { at: number; online: boolean }>();
+
+/**
+ * True when a dedicated runner (scripts/batch-runner.ts) is alive and serves
+ * this user. Missing table (migration not applied) or any error → false, so
+ * in-app processing keeps working exactly as before.
+ */
+export async function isRunnerOnline(db: AnySupabase, userId: string): Promise<boolean> {
+  const cached = runnerCache.get(userId);
+  if (cached && Date.now() - cached.at < 10_000) return cached.online;
+  let online = false;
+  try {
+    const since = new Date(Date.now() - RUNNER_ONLINE_WINDOW_MS).toISOString();
+    const { data, error } = await db
+      .from("worker_runners")
+      .select("id")
+      .eq("status", "online")
+      .gt("last_seen", since)
+      .or(`user_id.is.null,user_id.eq.${userId}`)
+      .limit(1);
+    online = !error && Array.isArray(data) && data.length > 0;
+  } catch {
+    online = false;
+  }
+  runnerCache.set(userId, { at: Date.now(), online });
+  return online;
 }
 
 /**
@@ -1650,24 +2279,20 @@ export async function processJobBatch(
   if (!job) return { ok: false, reason: "not_found", processed: 0, status: "missing" };
   if (job.status !== "running") return { ok: true, reason: "not_running", processed: 0, status: job.status };
 
+  // A dedicated runner (supercomputer / server, see osint-worker/README.md) is processing
+  // the queue: the web app must not compete with it, otherwise every open tab
+  // and the cron hook add a second stream of writes against the same database.
+  if (await isRunnerOnline(db, job.user_id)) {
+    return { ok: true, reason: "runner", processed: 0, status: job.status };
+  }
+
   const { data: settings } = await db
     .from("user_settings")
     .select("*")
     .eq("user_id", job.user_id)
     .maybeSingle();
-  const batchSize = Math.min(
-    MAX_BATCH_SIZE,
-    Math.max(
-      MIN_BATCH_SIZE,
-      Number((settings as { batch_size?: number | null } | null)?.batch_size ?? DEFAULT_BATCH_SIZE) ||
-        DEFAULT_BATCH_SIZE,
-    ),
-  );
-  const rawTimeout = Number(settings?.row_timeout_seconds);
-  const rowTimeoutSeconds = Math.min(
-    3600,
-    Math.max(30, Number.isFinite(rawTimeout) && rawTimeout >= 180 ? rawTimeout : 240),
-  );
+  const batchSize = resolveParallelRows(job, settings, MAX_BATCH_SIZE);
+  const rowTimeoutSeconds = resolveRowTimeoutSeconds(settings);
 
   // Recover rows abandoned by a crashed/timed-out invocation. They are retried
   // before new work, up to a fixed cap, so no CSV row is silently left behind.
@@ -1706,25 +2331,7 @@ export async function processJobBatch(
   if (!leased) return { ok: true, reason: "leased", processed: 0, status: job.status };
 
   try {
-    const keys = {
-      gemini_key: settings?.gemini_key ?? null,
-      perplexity_key: settings?.perplexity_key ?? null,
-      openai_key: settings?.openai_key ?? null,
-      anthropic_key: settings?.anthropic_key ?? null,
-      custom_ai_key: (settings as Record<string, string | null> | null)?.["custom_ai_key"] ?? null,
-      custom_ai_base_url:
-        (settings as Record<string, string | null> | null)?.["custom_ai_base_url"] ?? null,
-    } as Record<string, string | null>;
-
-    // Credentials of every OpenAI-compatible service the user saved.
-    const { data: savedServices } = await db
-      .from("ai_services")
-      .select("id, base_url, api_key")
-      .eq("user_id", job.user_id);
-    for (const svc of (savedServices ?? []) as { id: string; base_url: string; api_key: string }[]) {
-      keys[`svc:${svc.id}:url`] = svc.base_url;
-      keys[`svc:${svc.id}:key`] = svc.api_key;
-    }
+    const keys = await loadProviderKeys(db, job.user_id, settings);
 
 
 
@@ -1759,348 +2366,17 @@ export async function processJobBatch(
       return { ok: true, processed: 0, status: "running" };
     }
 
-    const runRow = async (row: any) => {
-      const label = `[${row.row_index + 1}] ${cleanCompanyName(row.company_name)}`;
-      const step: StepLogger = async (message, level = "info") => {
-        await db.from("job_rows").update({ heartbeat_at: new Date().toISOString() }).eq("id", row.id);
-        await log(db, jobId, job.user_id, `${label} · ${message}`, level);
-      };
-      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-      const abortController = new AbortController();
-      const heartbeatHandle = setInterval(() => {
-        void db.from("job_rows").update({ heartbeat_at: new Date().toISOString() }).eq("id", row.id);
-      }, 15_000);
-      try {
-        await step(`Record picked up from queue · attempt ${row.attempts}/${MAX_ROW_ATTEMPTS} · deadline ${rowTimeoutSeconds}s`);
-        const timeout = new Promise<never>((_, reject) => {
-          timeoutHandle = setTimeout(() => {
-            abortController.abort();
-            reject(new Error(`Company deadline exceeded after ${rowTimeoutSeconds}s`));
-          }, rowTimeoutSeconds * 1000);
-        });
-        const result = await Promise.race([
-          enrichCompany(row, job.model, keys, job.targets ?? {}, step, abortController.signal),
-          timeout,
-        ]);
-
-        // ---- Website / email post-processing guard ------------------------
-        {
-          const g = guardRow({ company_name: row.company_name, domain: result.domain, email: result.email });
-          for (const n of g.notes) await step(n, "warn");
-          let currentEmail = g.email;
-
-          if (result.email && !currentEmail) {
-            // The top candidate was rejected by guardRow (e.g. third-party platform).
-            // Fall back to the next best candidate from alternate_emails!
-            const alternates =
-              (result.verification_details?.["alternate_emails"] as {
-                email: string;
-                status: any;
-                confidence: number;
-              }[]) ?? [];
-            let fallbackFound = false;
-            for (const alt of alternates) {
-              const altGuard = guardRow({ company_name: row.company_name, domain: g.domain, email: alt.email });
-              if (altGuard.email) {
-                await step(
-                  `Primary address was filtered by guard; falling back to alternative: ${altGuard.email} (${alt.status} · score ${alt.confidence}/5)`,
-                  "info",
-                );
-                currentEmail = altGuard.email;
-                result.verification_status = alt.status;
-                result.confidence = alt.confidence;
-                g.freeMail = altGuard.freeMail;
-                fallbackFound = true;
-                break;
-              }
-            }
-            if (!fallbackFound) {
-              result.verification_status = "Unverified";
-              result.confidence = Math.min(result.confidence, 1);
-            }
-          }
-
-          result.domain = g.domain;
-          result.email = currentEmail;
-
-          if (g.freeMail && result.email) {
-            const matchesBiz = Boolean(
-              (row.company_name && emailMatchesCompany(result.email, row.company_name)) ||
-                (result.executive_name && looksPersonal(result.email, [{ name: result.executive_name }])),
-            );
-            // If the mailbox directly matches the Quebec company name or executive, allow full confidence
-            if (!matchesBiz) {
-              result.confidence = Math.min(result.confidence, 3);
-            }
-            result.verification_details = {
-              ...(result.verification_details ?? {}),
-              free_mail_contact: true,
-              company_name_match: matchesBiz,
-            };
-          }
-          if (result.domain) {
-            const { data: sameSite } = await db
-              .from("contacts")
-              .select("company_name, phone")
-              .eq("user_id", job.user_id)
-              .eq("domain", result.domain)
-              .neq("company_name", row.company_name)
-              .limit(20);
-            if (sameSite?.length && !sharedDomainAllowed(result.domain, row.company_name, sameSite, result.phone)) {
-              await step(
-                `${result.domain} is already used by "${sameSite[0]!.company_name}" and matches neither company — dropped`,
-                "warn",
-              );
-              const dropped = result.domain;
-              result.verification_details = { ...(result.verification_details ?? {}), duplicate_domain: dropped };
-              result.domain = null;
-              if (result.email?.endsWith(`@${dropped}`)) {
-                result.email = null;
-                result.verification_status = "Unverified";
-                result.confidence = Math.min(result.confidence, 1);
-              }
-            }
-          }
-        }
-
-        // ---- Cross-row duplicate guard ------------------------------------
-        // The same shared mailbox / switchboard often shows up for many
-        // companies (mall directories, franchise pages, web agencies). Keep it
-        // only for the first company it was proven for.
-        if (result.email) {
-          const { data: dupe } = await db
-            .from("contacts")
-            .select("company_name, email")
-            .eq("user_id", job.user_id)
-            .eq("email", result.email)
-            .neq("company_name", row.company_name)
-            .limit(1);
-          const other = dupe?.[0];
-          if (other) {
-            await step(
-              `${result.email} is already recorded for "${other.company_name}" — dropped as a shared/duplicate mailbox`,
-              "warn",
-            );
-            result.verification_details = {
-              ...(result.verification_details ?? {}),
-              duplicate_of: other.company_name,
-              duplicate_email: result.email,
-            };
-            result.email = null;
-            result.verification_status = "Unverified";
-            result.confidence = Math.min(result.confidence, 1);
-          }
-        }
-        if (result.phone) {
-          const { data: dupePhone } = await db
-            .from("contacts")
-            .select("company_name, phone")
-            .eq("user_id", job.user_id)
-            .eq("phone", result.phone)
-            .neq("company_name", row.company_name)
-            .limit(1);
-          const otherPhone = dupePhone?.[0];
-          if (otherPhone) {
-            await step(
-              `Phone ${result.phone} already belongs to "${otherPhone.company_name}" — dropped as duplicate`,
-              "warn",
-            );
-            result.verification_details = {
-              ...(result.verification_details ?? {}),
-              duplicate_phone_of: otherPhone.company_name,
-              duplicate_phone: result.phone,
-            };
-            result.phone = null;
-          }
-        }
-
-        await db.from("contacts").insert({
-
-          user_id: job.user_id,
-          job_id: jobId,
-          neq: row.neq,
-          company_name: row.company_name,
-          city: row.city,
-          postal_code: row.postal_code,
-          source_row: (row as { source_row?: Record<string, string> }).source_row ?? {},
-
-          executive_name: result.executive_name,
-          title: result.title,
-          email: result.email,
-          phone: result.phone,
-          domain: result.domain,
-          verification_status: result.verification_status,
-          confidence: result.confidence,
-          source: result.source,
-          address: result.address,
-          linkedin_url: result.linkedin_url,
-          facebook_url: result.facebook_url,
-          registry_url: result.registry_url,
-          company_status: result.company_status,
-          email_type: result.email_type,
-          verification_details: result.verification_details,
-        });
-
-        // Store separate rows for any additional leadership executives discovered
-        // Only when they have unique contact info (not just replications of the primary)
-        if (result.additional_executives && result.additional_executives.length > 0) {
-          let extraSaved = 0;
-          const seenEmailsForThisCompany = new Set<string>();
-          // Track emails already stored for this company in this batch
-          if (result.email) seenEmailsForThisCompany.add(result.email.toLowerCase());
-
-          for (const exec of result.additional_executives.slice(0, 10)) {
-            if (!exec.name) continue;
-            if (exec.name.trim().toLowerCase() === (result.executive_name ?? "").trim().toLowerCase()) continue;
-
-            // Skip if this executive has an email that's already used by another contact in this company
-            if (exec.email && seenEmailsForThisCompany.has(exec.email.toLowerCase())) {
-              await step(
-                `Skipping ${exec.name} - email ${exec.email} already assigned to another contact at ${row.company_name}`,
-                "info",
-              );
-              continue;
-            }
-
-            // Skip duplicate email across rows - same guard check as primary
-            if (exec.email) {
-              const { data: dupe } = await db
-                .from("contacts")
-                .select("company_name, email")
-                .eq("user_id", job.user_id)
-                .eq("email", exec.email)
-                .neq("company_name", row.company_name)
-                .limit(1);
-              const other = dupe?.[0];
-              if (other) {
-                await step(
-                  `Skipping ${exec.name} - email ${exec.email} already exists for "${other.company_name}" (cross-company duplicate)`,
-                  "info",
-                );
-                continue;
-              }
-            }
-
-            // Skip duplicate phone across rows
-            if (exec.phone) {
-              const { data: dupePhone } = await db
-                .from("contacts")
-                .select("company_name, phone")
-                .eq("user_id", job.user_id)
-                .eq("phone", exec.phone)
-                .neq("company_name", row.company_name)
-                .limit(1);
-              const otherPhone = dupePhone?.[0];
-              if (otherPhone) {
-                await step(
-                  `Skipping ${exec.name} - phone ${exec.phone} already exists for "${otherPhone.company_name}" (cross-company duplicate)`,
-                  "info",
-                );
-                continue;
-              }
-            }
-
-            if (exec.email) seenEmailsForThisCompany.add(exec.email.toLowerCase());
-
-            await db.from("contacts").insert({
-              user_id: job.user_id,
-              job_id: jobId,
-              neq: row.neq,
-              company_name: row.company_name,
-              city: row.city,
-              postal_code: row.postal_code,
-              source_row: (row as { source_row?: Record<string, string> }).source_row ?? {},
-              executive_name: exec.name,
-              title: exec.title || result.title,
-              email: exec.email,
-              phone: exec.phone || null,
-              domain: result.domain,
-              verification_status: exec.status,
-              confidence: exec.confidence,
-              source: `${result.source} (Executive leadership)`,
-              address: result.address,
-              linkedin_url: result.linkedin_url,
-              facebook_url: result.facebook_url,
-              registry_url: result.registry_url,
-              company_status: result.company_status,
-              email_type: exec.email
-                ? looksPersonal(exec.email, [{ name: exec.name }])
-                  ? "executive"
-                  : "company"
-                : "unknown",
-              verification_details: {
-                ...(result.verification_details ?? {}),
-                role_type: "leadership_team",
-                primary_executive: result.executive_name,
-              },
-            });
-            extraSaved++;
-          }
-          if (extraSaved > 0) {
-            await step(
-              `Stored ${extraSaved} additional leadership executive row(s) for ${row.company_name}`,
-              "info",
-            );
-          }
-        }
-
-        await db
-          .from("job_rows")
-          .update({ status: "done", processed_at: new Date().toISOString(), error: null, heartbeat_at: new Date().toISOString() })
-          .eq("id", row.id);
-        await step(
-          `Saved → ${result.email ?? "no email"} · ${result.verification_status} · score ${result.confidence}/5`,
-          result.verification_status === "Verified" || result.verification_status === "MX Verified"
-            ? "success"
-            : "warn",
-        );
-
-        return { valid: result.verification_status === "Verified" || result.verification_status === "MX Verified", failed: false };
-      } catch (err) {
-        if (err instanceof BlockedError) {
-          await db.from("job_rows").update({ status: "queued", claimed_at: null, heartbeat_at: null }).eq("id", row.id);
-          const paused = err.status === 429 ? "rate_limited" : "blocked";
-          await db
-            .from("batch_jobs")
-            .update({
-              status: "paused",
-              paused_reason: paused,
-              error: err.message,
-              lease_until: null,
-            })
-            .eq("id", jobId);
-          await log(db, jobId, job.user_id, `Paused: ${err.message}`, "error");
-          return { valid: false, failed: false, blocked: paused };
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        const failed = (row.attempts ?? 1) >= MAX_ROW_ATTEMPTS;
-        await db
-          .from("job_rows")
-          .update({
-            status: failed ? "failed" : "queued",
-            error: message,
-            claimed_at: null,
-            heartbeat_at: null,
-            ...(failed ? { processed_at: new Date().toISOString() } : {}),
-          })
-          .eq("id", row.id);
-        await log(
-          db,
-          jobId,
-          job.user_id,
-          `${label} · ${message}${failed ? " · retry limit reached" : " · queued for automatic retry"}`,
-          failed ? "error" : "warn",
-        );
-        return { valid: false, failed };
-      } finally {
-        clearInterval(heartbeatHandle);
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-      }
-    };
+    const rowLog = createBufferedJobLog(db, jobId, job.user_id);
+    const runRow = (row: any) =>
+      processClaimedRow({ db, job, keys, rowTimeoutSeconds, writeLog: (m, l) => rowLog.write(m, l) }, row);
 
     const outcomes: { valid: boolean; failed: boolean; blocked?: string }[] = [];
-    for (let i = 0; i < rows.length; i += batchSize) {
-      outcomes.push(...(await Promise.all(rows.slice(i, i + batchSize).map(runRow))));
+    try {
+      for (let i = 0; i < rows.length; i += batchSize) {
+        outcomes.push(...(await Promise.all(rows.slice(i, i + batchSize).map(runRow))));
+      }
+    } finally {
+      await rowLog.close();
     }
     const blocked = outcomes.find((outcome) => outcome.blocked);
     if (blocked?.blocked) {

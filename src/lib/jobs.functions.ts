@@ -5,13 +5,15 @@
 // - `pumpJob`: Client-side reactive pump that drives row enrichment while dashboard is open.
 // - `probeWorker`: Connection tester for external Google Colab / VPS OSINT workers.
 // - `claim_job_rows`: Interacts with PostgreSQL queue RPC to lease rows with heartbeat tracking.
-// - `exportContacts`: Formats and streams enriched contacts to CSV/JSON/XLSX.
+// - `exportContactsPage` / `exportJobLogsPage`: paginated CSV / TXT exports assembled in the browser.
 // ============================================================================
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { collectiveScore, scoreLabel } from "./domain-authority";
 import { createServerFn } from "@tanstack/react-start";
 import { MAX_ROW_TIMEOUT_SECONDS, MIN_ROW_TIMEOUT_SECONDS, parseDurationToSeconds } from "@/lib/duration";
 import { employeeBandFromSourceRow } from "@/lib/req";
+import type { ExportedContact } from "@/lib/export-format";
+import { MAX_PARALLEL_ROWS, RUNNER_ONLINE_WINDOW_MS } from "@/lib/parallel";
 
 export const getSettings = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -383,42 +385,227 @@ export const listJobs = createServerFn({ method: "GET" })
     return data ?? [];
   });
 
+/**
+ * Lightweight batch status, polled by the batch page. It deliberately does NOT
+ * return logs or contacts any more: shipping 400 log lines and 300 contacts
+ * (with their HTML evidence) every 2 seconds was the main source of database
+ * and page lag. Records, their logs and the raw log stream are loaded by the
+ * paginated functions below, only when they are on screen.
+ */
 export const getJob = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: { job_id: string }) => input)
   .handler(async ({ data, context }) => {
-    const { data: job } = await context.supabase
-      .from("batch_jobs")
-      .select("*")
-      .eq("id", data.job_id)
-      .eq("user_id", context.userId)
-      .maybeSingle();
-    const { data: logs } = await context.supabase
+    const [jobRes, activeRes] = await Promise.all([
+      context.supabase
+        .from("batch_jobs")
+        .select("*")
+        .eq("id", data.job_id)
+        .eq("user_id", context.userId)
+        .maybeSingle(),
+      context.supabase
+        .from("job_rows")
+        .select("id,row_index,company_name,claimed_at,heartbeat_at,attempts")
+        .eq("job_id", data.job_id)
+        .eq("status", "processing")
+        .order("row_index", { ascending: true })
+        .limit(MAX_PARALLEL_ROWS),
+    ]);
+    return {
+      job: jobRes.data,
+      activeRows: activeRes.data ?? [],
+    };
+  });
+
+/** True when a query failed only because the optional `row_no` column is not migrated yet. */
+function isMissingRowNo(error: any): boolean {
+  if (!error) return false;
+  const text = `${error.code ?? ""} ${error.message ?? ""}`;
+  return /42703|PGRST204|row_no/i.test(text);
+}
+
+/**
+ * Raw execution log stream. First call (no after_id) returns the newest
+ * `limit` lines; later calls return only lines newer than `after_id`, so the
+ * page never re-downloads what it already has.
+ */
+export const getJobLogs = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { job_id: string; after_id?: number | null; limit?: number }) => input)
+  .handler(async ({ data, context }) => {
+    const limit = Math.min(500, Math.max(1, data.limit ?? 200));
+    if (data.after_id) {
+      const { data: rows, error } = await context.supabase
+        .from("job_logs")
+        .select("id,created_at,level,message")
+        .eq("job_id", data.job_id)
+        .gt("id", data.after_id)
+        .order("id", { ascending: true })
+        .limit(limit);
+      if (error) throw new Error(error.message);
+      return { logs: rows ?? [] };
+    }
+    const { data: rows, error } = await context.supabase
       .from("job_logs")
-      .select("*")
+      .select("id,created_at,level,message")
       .eq("job_id", data.job_id)
       .order("id", { ascending: false })
-      .limit(400);
-    const { data: activeRows } = await context.supabase
+      .limit(limit);
+    if (error) throw new Error(error.message);
+    return { logs: (rows ?? []).reverse() };
+  });
+
+const RECORD_CONTACT_COLUMNS =
+  "id, company_name, neq, executive_name, title, email, phone, domain, address, verification_status, confidence, source, email_type, created_at";
+
+/**
+ * Every record of a batch (not just the recent ones), paginated. Each record
+ * comes with a light summary of the contacts saved for it; the full evidence
+ * and step-by-step log of one record is fetched by getJobRecordDetail when the
+ * user opens it.
+ */
+export const listJobRecords = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator(
+    (input: {
+      job_id: string;
+      offset?: number;
+      limit?: number;
+      status?: "all" | "done" | "failed" | "queued" | "processing";
+      search?: string;
+      order?: "recent" | "row";
+    }) => input,
+  )
+  .handler(async ({ data, context }) => {
+    const limit = Math.min(50, Math.max(1, data.limit ?? 25));
+    const offset = Math.max(0, data.offset ?? 0);
+    let query = context.supabase
       .from("job_rows")
-      .select("id,row_index,company_name,claimed_at,heartbeat_at,attempts")
+      .select("id,row_index,neq,company_name,city,postal_code,status,attempts,error,processed_at,claimed_at", {
+        count: "exact",
+      })
       .eq("job_id", data.job_id)
-      .eq("status", "processing")
-      .order("row_index", { ascending: true })
-      .limit(8);
-    const { data: contacts } = await context.supabase
+      .eq("user_id", context.userId);
+    if (data.status && data.status !== "all") query = query.eq("status", data.status);
+    const s = (data.search ?? "").replace(/[%,()*]/g, "").trim().slice(0, 120);
+    if (s) query = query.or(`company_name.ilike.%${s}%,neq.ilike.%${s}%`);
+    query =
+      data.order === "row"
+        ? query.order("row_index", { ascending: true })
+        : query
+            .order("claimed_at", { ascending: false, nullsFirst: false })
+            .order("row_index", { ascending: true });
+    const { data: rows, count, error } = await query.range(offset, offset + limit - 1);
+    if (error) throw new Error(error.message);
+    const list = (rows ?? []) as any[];
+
+    const names = [...new Set(list.map((r) => String(r.company_name ?? "")).filter(Boolean))];
+    let contacts: any[] = [];
+    if (names.length) {
+      const { data: found, error: cErr } = await context.supabase
+        .from("contacts")
+        .select(RECORD_CONTACT_COLUMNS)
+        .eq("job_id", data.job_id)
+        .eq("user_id", context.userId)
+        .in("company_name", names)
+        .limit(1000);
+      if (cErr) throw new Error(cErr.message);
+      contacts = found ?? [];
+    }
+    return {
+      total: count ?? 0,
+      records: list.map((r) => ({
+        ...r,
+        contacts: contacts.filter((c) => c.company_name === r.company_name),
+      })),
+    };
+  });
+
+/** Full detail of one record: its complete step-by-step log and saved contacts with evidence. */
+export const getJobRecordDetail = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { job_id: string; row_index: number; company_name: string }) => input)
+  .handler(async ({ data, context }) => {
+    const rowNo = Math.max(0, Math.floor(data.row_index)) + 1;
+    const fetchLogs = async (useColumn: boolean) => {
+      let q = context.supabase
+        .from("job_logs")
+        .select("id,created_at,level,message")
+        .eq("job_id", data.job_id)
+        .eq("user_id", context.userId);
+      // `row_no` comes from the optional migration; typed loosely so the code
+      // still compiles (and falls back to a LIKE match) before it is applied.
+      q = useColumn ? (q as any).eq("row_no", rowNo) : q.like("message", `[${rowNo}] %`);
+      return q.order("id", { ascending: true }).limit(1000);
+    };
+    let logsRes = await fetchLogs(true);
+    if (logsRes.error && isMissingRowNo(logsRes.error)) logsRes = await fetchLogs(false);
+    if (logsRes.error) throw new Error(logsRes.error.message);
+
+    const { data: contacts, error } = await context.supabase
       .from("contacts")
-      .select("id, company_name, neq, executive_name, title, email, phone, domain, verification_status, confidence, source, verification_details, registry_url, linkedin_url, created_at")
+      .select(
+        "id, company_name, neq, executive_name, title, email, phone, domain, address, verification_status, confidence, source, email_type, verification_details, registry_url, linkedin_url, facebook_url, created_at",
+      )
       .eq("job_id", data.job_id)
       .eq("user_id", context.userId)
-      .order("created_at", { ascending: false })
-      .limit(300);
-    return {
-      job,
-      logs: (logs ?? []).reverse(),
-      activeRows: activeRows ?? [],
-      contacts: contacts ?? [],
-    };
+      .eq("company_name", data.company_name)
+      .limit(50);
+    if (error) throw new Error(error.message);
+    return { logs: logsRes.data ?? [], contacts: contacts ?? [] };
+  });
+
+/**
+ * Export helper: every log line of a batch, oldest first, in pages small
+ * enough for a serverless response (~2 MB). Call again with next_after_id
+ * until it is null.
+ */
+export const exportJobLogsPage = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { job_id: string; after_id?: number | null }) => input)
+  .handler(async ({ data, context }) => {
+    const out: { id: number; created_at: string; level: string; message: string }[] = [];
+    let after = data.after_id ?? 0;
+    let bytes = 0;
+    // 500-line pages, stopping at ~1.5 MB so one response stays well under
+    // serverless body limits even when log lines carry long source previews.
+    const PAGE = 500;
+    for (let page = 0; page < 8; page++) {
+      const { data: rows, error } = await context.supabase
+        .from("job_logs")
+        .select("id,created_at,level,message")
+        .eq("job_id", data.job_id)
+        .eq("user_id", context.userId)
+        .gt("id", after)
+        .order("id", { ascending: true })
+        .limit(PAGE);
+      if (error) throw new Error(error.message);
+      const list = (rows ?? []) as typeof out;
+      for (const r of list) bytes += (r.message?.length ?? 0) + 64;
+      out.push(...list);
+      if (list.length < PAGE) return { logs: out, next_after_id: null as number | null };
+      after = list[list.length - 1]!.id;
+      if (bytes > 1_500_000) break;
+    }
+    return { logs: out, next_after_id: after as number | null };
+  });
+
+/** Export helper: every queued row of a batch (no source data), 1,000 per call. */
+export const exportJobRowsPage = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { job_id: string; offset?: number }) => input)
+  .handler(async ({ data, context }) => {
+    const offset = Math.max(0, data.offset ?? 0);
+    const { data: rows, error } = await context.supabase
+      .from("job_rows")
+      .select("row_index,neq,company_name,city,postal_code,status,attempts,error,claimed_at,processed_at")
+      .eq("job_id", data.job_id)
+      .eq("user_id", context.userId)
+      .order("row_index", { ascending: true })
+      .range(offset, offset + 999);
+    if (error) throw new Error(error.message);
+    const list = rows ?? [];
+    return { rows: list, next_offset: list.length < 1000 ? null : offset + list.length };
   });
 
 /** Client-side pump: processes one bounded batch while the dashboard is open. */
@@ -436,6 +623,125 @@ export const pumpJob = createServerFn({ method: "POST" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { processJobBatch } = await import("./enrich.server");
     return processJobBatch(supabaseAdmin as never, data.job_id);
+  });
+
+/**
+ * Per-batch "rows processed at the same time", chosen in the web app (also
+ * while the batch runs). Stored in batch_jobs.targets, so the in-app processor
+ * and the dedicated runner both pick it up within seconds.
+ * null = follow the Settings page value again. Not allowed on finished batches.
+ */
+export const setJobParallelRows = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { job_id: string; parallel_rows: number | null }) => input)
+  .handler(async ({ data, context }) => {
+    const n = data.parallel_rows;
+    if (n !== null && (!Number.isInteger(n) || n < 1 || n > MAX_PARALLEL_ROWS)) {
+      throw new Error(`Rows at the same time must be a whole number between 1 and ${MAX_PARALLEL_ROWS}.`);
+    }
+    const { data: job, error } = await context.supabase
+      .from("batch_jobs")
+      .select("id,status,targets")
+      .eq("id", data.job_id)
+      .eq("user_id", context.userId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!job) throw new Error("Job not found.");
+    if (job.status === "completed" || job.status === "stopped") {
+      throw new Error("This batch is finished; there is nothing left to process.");
+    }
+    const targets = { ...((job.targets as Record<string, unknown> | null) ?? {}) };
+    if (n === null) delete targets["parallelRows"];
+    else targets["parallelRows"] = n;
+    const { error: saveError } = await context.supabase
+      .from("batch_jobs")
+      .update({ targets: targets as never })
+      .eq("id", data.job_id)
+      .eq("user_id", context.userId);
+    if (saveError) throw new Error(saveError.message);
+    await context.supabase.from("job_logs").insert({
+      job_id: data.job_id,
+      user_id: context.userId,
+      message:
+        n === null
+          ? "Rows processed at the same time: back to the Settings value (changed from the web app)"
+          : `Rows processed at the same time set to ${n} (changed from the web app)`,
+    });
+    return { ok: true, parallel_rows: n };
+  });
+
+export type RunnerBackend = {
+  url: string;
+  active: number;
+  total: number;
+  errors: number;
+  down: boolean;
+  last_seconds: number;
+};
+export type RunnerInfo = {
+  id: string;
+  hostname: string;
+  label: string | null;
+  status: string;
+  online: boolean;
+  max_concurrency: number;
+  active_rows: number;
+  rows_done: number;
+  rows_failed: number;
+  last_seen: string;
+  backends: RunnerBackend[];
+  slurm_job_id: string | null;
+  /** Database protection seen by the runner: ok | slow | down | full. */
+  db_state: string | null;
+  db_cap: number | null;
+  db_usage_mb: number | null;
+  db_limit_mb: number | null;
+};
+
+/**
+ * Dedicated runners (supercomputer / server / Colab) seen in the last 10
+ * minutes. `available: false` when the runner migration is not applied yet.
+ */
+export const getRunnerStatus = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }): Promise<{ available: boolean; runners: RunnerInfo[] }> => {
+    const since = new Date(Date.now() - 10 * 60_000).toISOString();
+    const { data, error } = await (context.supabase as any)
+      .from("worker_runners")
+      .select("id,hostname,label,status,max_concurrency,active_rows,rows_done,rows_failed,last_seen,backends,meta")
+      .gt("last_seen", since)
+      .order("last_seen", { ascending: false })
+      .limit(10);
+    if (error) return { available: false, runners: [] };
+    const now = Date.now();
+    const runners: RunnerInfo[] = ((data ?? []) as any[]).map((r) => ({
+      id: String(r.id),
+      hostname: String(r.hostname ?? ""),
+      label: r.label ?? null,
+      status: String(r.status ?? "offline"),
+      online: r.status !== "offline" && now - new Date(r.last_seen).getTime() < RUNNER_ONLINE_WINDOW_MS,
+      max_concurrency: Number(r.max_concurrency ?? 0),
+      active_rows: Number(r.active_rows ?? 0),
+      rows_done: Number(r.rows_done ?? 0),
+      rows_failed: Number(r.rows_failed ?? 0),
+      last_seen: String(r.last_seen),
+      backends: Array.isArray(r.backends)
+        ? (r.backends as any[]).map((b) => ({
+            url: String(b.url ?? ""),
+            active: Number(b.active ?? 0),
+            total: Number(b.total ?? 0),
+            errors: Number(b.errors ?? 0),
+            down: Boolean(b.down),
+            last_seconds: Number(b.last_seconds ?? 0),
+          }))
+        : [],
+      slurm_job_id: r.meta?.slurm_job_id ? String(r.meta.slurm_job_id) : null,
+      db_state: r.meta?.db_state ? String(r.meta.db_state) : null,
+      db_cap: Number.isFinite(Number(r.meta?.db_cap)) && r.meta?.db_cap !== null ? Number(r.meta.db_cap) : null,
+      db_usage_mb: Number.isFinite(Number(r.meta?.db_usage_mb)) && r.meta?.db_usage_mb !== null ? Number(r.meta.db_usage_mb) : null,
+      db_limit_mb: Number.isFinite(Number(r.meta?.db_limit_mb)) && r.meta?.db_limit_mb !== null ? Number(r.meta.db_limit_mb) : null,
+    }));
+    return { available: true, runners };
   });
 
 type ContactFilters = {
@@ -500,32 +806,6 @@ export const listContacts = createServerFn({ method: "POST" })
     };
   });
 
-const CSV_HEADERS = [
-  "NEQ",
-  "Company Name",
-  "Employee Code",
-  "Executive Name",
-  "Title",
-  "Email",
-  "Phone",
-  "Domain",
-  "Address",
-  "City",
-  "Postal Code",
-  "Verification Status",
-  "Confidence Score",
-  "Discovery Source",
-  "Email Type",
-  "Verification Checks",
-  "LinkedIn",
-  "Facebook",
-  "Registry Record",
-  "Company Status",
-  "Source Trust Score",
-  "Source Trust Rating",
-  "Top Source",
-  "References (link — domain score)",
-];
 
 
 type ContactReference = { url: string; host: string; score: number; tier?: string };
@@ -544,10 +824,6 @@ function sourceScoreOf(row: { verification_details?: unknown }): number {
   return collectiveScore(referencesOf(row).map((r) => ({ host: r.host, score: r.score, tier: r.tier ?? "" })));
 }
 
-function csvCell(value: unknown) {
-  const s = value == null ? "" : String(value);
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
 
 export const deleteContacts = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -576,14 +852,14 @@ export const cleanupContactWebsites = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const { guardRow, sharedDomainAllowed } = await import("./domain-guard");
-    const { data, error } = await context.supabase
-      .from("contacts")
-      .select("id, company_name, domain, email, phone, confidence, verification_status, created_at")
-      .eq("user_id", context.userId)
-      .order("created_at", { ascending: true })
-      .limit(50000);
-    if (error) throw new Error(error.message);
-    const rows = data ?? [];
+    const rows = await fetchAllRows<any>(() =>
+      context.supabase
+        .from("contacts")
+        .select("id, company_name, domain, email, phone, confidence, verification_status, created_at")
+        .eq("user_id", context.userId)
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true }),
+    );
     const kept = new Map<string, { company_name: string; phone: string | null }[]>();
     let websites = 0;
     let emails = 0;
@@ -778,31 +1054,64 @@ export const recheckContacts = createServerFn({ method: "POST" })
     return { ok: true, job_id: jobId, rows: list.length };
   });
 
-export const exportContacts = createServerFn({ method: "POST" })
+const EXPORT_CONTACT_COLUMNS =
+  "id,job_id,neq,company_name,executive_name,title,email,phone,domain,address,city,postal_code,verification_status,confidence,source,email_type,linkedin_url,facebook_url,registry_url,company_status,source_row,created_at,vd_reasons:verification_details->reasons,vd_references:verification_details->references,vd_source_score:verification_details->source_score";
 
+const EXPORT_PAGE_SIZE = 500;
+
+/**
+ * Contacts export, one page at a time. The browser calls it repeatedly
+ * (offset = next_offset) and assembles the CSV, so exports are no longer cut
+ * at the database's 1,000-row response cap and never exceed a serverless
+ * response limit. Only the evidence fields the CSV needs are read — not the
+ * stored HTML previews.
+ */
+export const exportContactsPage = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((input: ContactFilters) => input)
+  .inputValidator((input: ContactFilters & { offset?: number }) => input)
   .handler(async ({ data, context }) => {
-    let query = context.supabase.from("contacts").select("*").eq("user_id", context.userId);
+    const offset = Math.max(0, data.offset ?? 0);
+    let query = context.supabase.from("contacts").select(EXPORT_CONTACT_COLUMNS).eq("user_id", context.userId);
     query = applyContactFilters(query, data);
-    const { data: rows } = await query.order("created_at", { ascending: false }).limit(50000);
+    const { data: rows, error } = await query
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: true })
+      .range(offset, offset + EXPORT_PAGE_SIZE - 1);
+    if (error) throw new Error(error.message);
     const list = (rows ?? []) as any[];
-
-    // Replay the original uploaded columns first, so the export is the user's
-    // own file plus everything the pipeline discovered.
-    const original: string[] = [];
-    for (const r of list) {
-      const src = r.source_row && typeof r.source_row === "object" ? r.source_row : {};
-      for (const key of Object.keys(src)) if (!original.includes(key)) original.push(key);
-      if (original.length >= 60) break;
-    }
-
-    const lines = [[...original, ...CSV_HEADERS].map(csvCell).join(",")];
-    for (const r of list) {
-      const src = (r.source_row ?? {}) as Record<string, unknown>;
-      lines.push(
-        [
-          ...original.map((k) => src[k] ?? ""),
+    const out: ExportedContact[] = list.map((r) => {
+      const details = {
+        verification_details: {
+          reasons: r.vd_reasons,
+          references: r.vd_references,
+          source_score: r.vd_source_score,
+        },
+      };
+      const src = (r.source_row && typeof r.source_row === "object" ? r.source_row : {}) as Record<string, unknown>;
+      const refs = referencesOf(details);
+      const score = sourceScoreOf(details);
+      const reasons = Array.isArray(r.vd_reasons) ? (r.vd_reasons as unknown[]).map(String) : [];
+      return {
+        id: r.id,
+        job_id: r.job_id ?? null,
+        neq: r.neq ?? null,
+        company_name: r.company_name ?? "",
+        executive_name: r.executive_name ?? null,
+        title: r.title ?? null,
+        email: r.email ?? null,
+        phone: r.phone ?? null,
+        domain: r.domain ?? null,
+        address: r.address ?? null,
+        verification_status: r.verification_status ?? null,
+        confidence: r.confidence ?? null,
+        source: r.source ?? null,
+        created_at: r.created_at ?? null,
+        reasons,
+        references: refs.map((ref) => ({ url: ref.url, host: ref.host, score: ref.score })),
+        original: Object.fromEntries(
+          Object.entries(src).map(([k, v]) => [k, v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v)]),
+        ),
+        cells: [
           r.neq,
           r.company_name,
           employeeBandFromSourceRow(src) ?? "N",
@@ -818,26 +1127,40 @@ export const exportContacts = createServerFn({ method: "POST" })
           r.confidence,
           r.source,
           r.email_type,
-          Array.isArray(r.verification_details?.reasons)
-            ? r.verification_details.reasons.join(" | ")
-            : "",
+          reasons.join(" | "),
           r.linkedin_url,
           r.facebook_url,
           r.registry_url,
           r.company_status,
-          sourceScoreOf(r),
-          scoreLabel(sourceScoreOf(r)),
-          referencesOf(r)[0]?.url ?? "",
-          referencesOf(r)
-            .map((ref) => `${ref.url} (${ref.host} — ${ref.score}/100)`)
-            .join("\n"),
-        ]
-          .map(csvCell)
-          .join(","),
-      );
-    }
-    return { csv: list.length ? lines.join("\n") : "", count: list.length };
+          score,
+          scoreLabel(score),
+          refs[0]?.url ?? "",
+          refs.map((ref) => `${ref.url} (${ref.host} — ${ref.score}/100)`).join("\n"),
+        ].map((v) => (v == null ? null : typeof v === "number" ? v : String(v))),
+      };
+    });
+    return {
+      rows: out,
+      next_offset: list.length < EXPORT_PAGE_SIZE ? null : offset + list.length,
+    };
   });
+
+/**
+ * Reads every row of a query in 1,000-row pages. Supabase returns at most
+ * 1,000 rows per request whatever `.limit()` says, which silently truncated
+ * the dashboard statistics and exports before.
+ */
+async function fetchAllRows<T = any>(build: () => any, max = 50_000, pageSize = 1000): Promise<T[]> {
+  const out: T[] = [];
+  for (let from = 0; from < max; from += pageSize) {
+    const { data, error } = await build().range(from, Math.min(from + pageSize, max) - 1);
+    if (error) throw new Error(error.message);
+    const list = (data ?? []) as T[];
+    out.push(...list);
+    if (list.length < pageSize) break;
+  }
+  return out;
+}
 
 export const dashboardStats = createServerFn({ method: "GET" })
 
@@ -874,14 +1197,14 @@ export const contactStats = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const uid = context.userId;
-    const { data: rows } = await context.supabase
-      .from("contacts")
-      .select("verification_status,email,confidence,company_status,created_at")
-      .eq("user_id", uid)
-      .order("created_at", { ascending: false })
-      .limit(50000);
-
-    const list = (rows ?? []) as any[];
+    const list = await fetchAllRows<any>(() =>
+      context.supabase
+        .from("contacts")
+        .select("verification_status,email,confidence,company_status,created_at")
+        .eq("user_id", uid)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true }),
+    );
     const now = Date.now();
     const since = (ms: number) => list.filter((r) => now - new Date(r.created_at).getTime() <= ms);
     const dissolvedRe = /dissol|radi|struck|inactive/i;
@@ -998,13 +1321,15 @@ function computeBandFunnel(list: any[]) {
 export const bandFunnelStats = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { data: rows } = await context.supabase
-      .from("contacts")
-      .select("source_row,email,verification_status,confidence")
-      .eq("user_id", context.userId)
-      .order("created_at", { ascending: false })
-      .limit(50000);
-    return computeBandFunnel((rows ?? []) as any[]);
+    const rows = await fetchAllRows<any>(() =>
+      context.supabase
+        .from("contacts")
+        .select("source_row,email,verification_status,confidence")
+        .eq("user_id", context.userId)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true }),
+    );
+    return computeBandFunnel(rows);
   });
 
 /**
@@ -1015,16 +1340,20 @@ export const dashboardSnapshot = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
     const uid = context.userId;
-    const [contactsRes, jobsRes] = await Promise.all([
-      context.supabase
-        .from("contacts")
-        .select("*")
-        .eq("user_id", uid)
-        .order("created_at", { ascending: false })
-        .limit(50000),
+    const [list, jobsRes] = await Promise.all([
+      // Only the columns the snapshot uses — not the stored HTML evidence.
+      fetchAllRows<any>(() =>
+        context.supabase
+          .from("contacts")
+          .select(
+            "id,company_name,neq,source_row,executive_name,title,email,phone,domain,address,city,postal_code,verification_status,confidence,company_status,source,created_at",
+          )
+          .eq("user_id", uid)
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: true }),
+      ),
       context.supabase.from("batch_jobs").select("id", { count: "exact", head: true }).eq("user_id", uid),
     ]);
-    const list = (contactsRes.data ?? []) as any[];
     const funnel = computeBandFunnel(list);
     const found = list.filter((r) => Boolean(r.email));
     const verified = list.filter((r) => ["Verified", "MX Verified"].includes(String(r.verification_status ?? "")));

@@ -104,6 +104,11 @@ const HEADER_MAP: Record<string, keyof Omit<ReqRow, "row_index">> = {
   "code intervalle employes": "employee_band",
   "intervalle emplois quebec": "employee_band",
   "intervalle emplois québec": "employee_band",
+  // English REQ export (Registraire des entreprises file with English headers)
+  "principal name": "company_name",
+  "québec employee count range code": "employee_band",
+  "quebec employee count range code": "employee_band",
+  "domiciliary address line 2": "city",
 };
 
 /** Header names (normalised) that carry the REQ employee-size code. */
@@ -147,7 +152,8 @@ export function addressFromSourceRow(src: Record<string, unknown>): string | nul
       k === "adr_domcl_lign1_adr" ||
       k === "adr_domcl" ||
       k === "adresse_domicile" ||
-      k === "adresse_etablissement"
+      k === "adresse_etablissement" ||
+      k === "domiciliary address line 1"
     ) {
       if (typeof value === "string" && value.trim().length > 3) {
         return value.trim();
@@ -177,7 +183,8 @@ export function activityFromSourceRow(src: Record<string, unknown>): string | nu
       k === "secteur" ||
       k === "secteur_activite" ||
       k === "industry" ||
-      k === "domaine"
+      k === "domaine" ||
+      k === "description of economic activity"
     ) {
       if (typeof value === "string") {
         const v = value.trim();
@@ -207,7 +214,9 @@ export function tradeNamesFromSourceRow(src: Record<string, unknown>): string[] 
       k === "dba" ||
       k === "trade_name" ||
       k === "trade name" ||
-      k === "trade_names"
+      k === "trade_names" ||
+      k === "other active names" ||
+      k === "name subject to foreign language requirements"
     ) {
       if (typeof value === "string" && value.trim().length > 1 && value.trim() !== "-") {
         for (const part of value.split(";")) {
@@ -267,6 +276,21 @@ export function cleanNeq(raw: string): string {
 }
 
 /** "Québec (Québec)" -> "Québec" */
+/**
+ * City from the stored source row, for rows uploaded before their city column
+ * was recognised (English REQ export: "Domiciliary Address Line 2" = "Montréal (Québec)").
+ */
+export function cityFromSourceRow(src: Record<string, unknown>): string | null {
+  if (!src || typeof src !== "object") return null;
+  for (const [key, value] of Object.entries(src)) {
+    const k = key.toString().replace(/^\uFEFF/, "").trim().toLowerCase();
+    if (HEADER_MAP[k] !== "city") continue;
+    const v = value == null ? "" : String(value).trim();
+    if (v.length > 1 && v !== "-") return cleanCity(v);
+  }
+  return null;
+}
+
 export function cleanCity(raw: string): string {
   return raw.replace(/\s*\(.*\)\s*$/, "").trim();
 }
@@ -409,7 +433,6 @@ export const OSINT_SOURCES = [
   { key: "facebook", label: "Facebook page", hint: "Public Facebook / mbasic about page often exposes an email" },
   { key: "domainGuess", label: "Direct domain probing", hint: "Try name.com / name.ca when search finds no site" },
   { key: "deepCrawl", label: "Deep site crawl", hint: "sitemap.xml + /contact, /nous-joindre, /equipe pages" },
-  { key: "patternEmails", label: "Email pattern guessing", hint: "first.last@domain candidates, MX-checked" },
   { key: "companyStatus", label: "Legal status (active / dissolved)", hint: "Only saved when two independent registry sources agree — untick to ignore status entirely" },
   { key: "useAiFallback", label: "AI fallback", hint: "Only call the AI model when OSINT finds nothing" },
 

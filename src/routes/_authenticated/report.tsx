@@ -208,8 +208,8 @@ function ReportPage() {
               ever stored as a source.
             </>,
             <>
-              <b>Pattern generation</b> — when an executive name and a verified corporate domain are both known, common
-              address patterns are generated as candidates, never as confirmed results.
+              <b>No generated addresses</b> — the pipeline only keeps emails that are published on a public page;
+              name patterns (first.last@domain) are never generated and unpublished AI suggestions are discarded.
             </>,
             <>
               <b>Generic fallback</b> — where no executive address exists, role addresses (info@, contact@) are captured
@@ -258,7 +258,7 @@ function ReportPage() {
             ["4", "Two independent trusted sources agree, corporate domain, full mail configuration"],
             ["3", "Single trusted source, or verified generic/role address on the corporate domain"],
             ["2", "Directory or low-trust source, domain plausible, no corroboration"],
-            ["1", "Pattern-generated or weakly inferred candidate — treat as a hypothesis"],
+            ["1", "Weakly inferred candidate — treat as a hypothesis"],
             ["0", "No result"],
           ]}
         />

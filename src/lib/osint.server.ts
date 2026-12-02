@@ -220,7 +220,7 @@ export type OsintOptions = {
   domainGuess?: boolean | undefined;
   /** Crawl sitemap.xml + common contact/about/team paths. */
   deepCrawl?: boolean | undefined;
-  /** Build first.last@domain style candidates from an executive name. */
+  /** Deprecated and ignored: email addresses are never generated from names. */
   patternEmails?: boolean | undefined;
   /** Query public company-registry mirrors (b2bhint, opencorporates…) by NEQ. */
   registry?: boolean | undefined;
@@ -236,6 +236,12 @@ export type OsintOptions = {
   customSites?: string[] | undefined;
   /** Accept generic mailboxes (info@, contact@) when no executive email exists. */
   allowGenericEmail?: boolean | undefined;
+  /**
+   * Lets the OSINT worker label a company "Direction - <Company>" when no named
+   * person exists. The label itself is applied after scoring (see enrich.server),
+   * so placeholder names never inflate a confidence score.
+   */
+  institutionalFallback?: boolean | undefined;
   /** Cancels outstanding work when this company reaches its deadline. */
   signal?: AbortSignal | undefined;
 };
@@ -471,6 +477,10 @@ export type WorkerOsintResult = {
   socials?: Record<string, string>;
   texts: string[];
   trail: string[];
+  /** The worker's complete step log (used to spot guessed emails; not stored). */
+  fullLog?: string[];
+  /** Which search engines answered for this company (newer workers). */
+  searchSummary?: string | null;
   rawExecutionSources?: Array<{
     url: string;
     selector: string;
@@ -496,6 +506,8 @@ export async function workerOsint(input: {
   sites: string[];
   activity?: string | null;
   trade_names?: string[];
+  institutional_fallback?: boolean;
+  sources?: Record<string, boolean>;
 }, parentSignal?: AbortSignal): Promise<WorkerOsintResult | null> {
   const base = runtimeWorker.url ?? process.env["OSINT_WORKER_URL"];
   const secret = runtimeWorker.secret ?? process.env["OSINT_WORKER_SECRET"];
@@ -523,6 +535,10 @@ export async function workerOsint(input: {
         country: "Canada",
         activity: input.activity ?? null,
         trade_names: input.trade_names ?? [],
+        // Updated workers skip their "Direction - X" fallback unless this is true,
+        // and never generate first.last@ addresses.
+        institutional_fallback: input.institutional_fallback === true,
+        generate_patterns: false,
       }),
       signal: ctrl.signal,
     });
@@ -541,10 +557,13 @@ export async function workerOsint(input: {
         .map((e) => e.trim().toLowerCase())
         .filter((e) => {
           if (DUMMY_EMAIL_PATTERNS.test(e)) return false;
+          // hosting firewall / abuse mailboxes and website vendors (site-firewall@d2cmedia.ca)
+          if (/^(?:site-firewall|firewall|abuse|postmaster|hostmaster|mailer-daemon|dmca)@/.test(e)) return false;
           const at = e.split("@");
           if (at.length !== 2) return false;
           const ed = cleanDomain(at[1]) || at[1]?.trim().toLowerCase();
           if (!ed || DUMMY_DOMAINS.test(ed)) return false;
+          if (/(?:^|\.)d2cmedia\.(?:ca|com)$/.test(ed)) return false;
           return isFreeMailDomain(ed) || !isBlockedSite(ed);
         });
 
@@ -569,8 +588,12 @@ export async function workerOsint(input: {
         .slice(0, 10),
       people: (d.people ?? [])
         .filter((p) => p && typeof p.name === "string")
-        .map((p) => ({ name: p.name, title: p.title ?? "" }))
-        .slice(0, 25),
+        .map((p) => {
+          const ownEmail = typeof p.email === "string" ? sanitizeEmailList([p.email])[0] ?? null : null;
+          const ownPhone = typeof p.phone === "string" ? formatValidCanadianPhone(p.phone) : null;
+          return { name: p.name, title: p.title ?? "", email: ownEmail, phone: ownPhone };
+        })
+        .slice(0, 40),
       domain: str(d.domain),
       address: str(d.address),
       linkedin: str(d.linkedin) ?? socials["linkedin.com"] ?? null,
@@ -578,6 +601,10 @@ export async function workerOsint(input: {
       socials,
       texts: (d.texts ?? []).filter((t) => typeof t === "string").map((t) => t.slice(0, 12_000)).slice(0, 25),
       trail: (d.trail ?? []).filter((t) => typeof t === "string").slice(0, 25),
+      fullLog: (Array.isArray((d as any).log) ? ((d as any).log as unknown[]) : [])
+        .filter((t): t is string => typeof t === "string")
+        .slice(-400),
+      searchSummary: typeof (d as any).search_summary === "string" ? ((d as any).search_summary as string) : null,
       rawExecutionSources: ((d.rawExecutionSources ?? (d as any).raw_execution_sources ?? []) as any[]).slice(0, 20),
     };
   } catch {
@@ -1154,7 +1181,38 @@ function normalizeName(name: string) {
   return { first: parts[0] ?? "", last: parts[parts.length - 1] ?? "" };
 }
 
-/** first.last@ / flast@ / first@ candidates for a known executive on a known domain. */
+/**
+ * The shapes the Python worker's old permutator produced. Used only to
+ * recognise and discard such guesses — never to create candidates.
+ */
+function workerPermutations(personName: string, domain: string): string[] {
+  const parts = personName
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .split(/\s+/)
+    .map((p) => p.replace(/[^a-z]/g, ""))
+    .filter((p) => p.length >= 2);
+  const d = domain.toLowerCase();
+  if (parts.length === 0) return [];
+  if (parts.length < 2) return [`${parts[0]}@${d}`];
+  const first = parts[0]!;
+  const last = parts[parts.length - 1]!;
+  return [
+    `${first}.${last}@${d}`,
+    `${first[0]}.${last}@${d}`,
+    `${first[0]}${last}@${d}`,
+    `${first}@${d}`,
+    `${last}@${d}`,
+    `${first}${last}@${d}`,
+    `${first}_${last}@${d}`,
+  ];
+}
+
+/**
+ * first.last@ / flast@ / first@ shapes for a name. Kept for reference only:
+ * the pipeline no longer generates candidate addresses from names.
+ */
 export function emailPatterns(personName: string, domain: string): string[] {
   const { first, last } = normalizeName(personName);
   if (!first || !last || first === last) return [];
@@ -1423,6 +1481,7 @@ export async function gatherEvidence(
       .filter(Boolean)
       .slice(0, 12),
     allowGenericEmail: options.allowGenericEmail !== false,
+    institutionalFallback: options.institutionalFallback === true,
   };
 
   const trail: string[] = [];
@@ -1441,12 +1500,23 @@ export async function gatherEvidence(
     sites: opt.customSites,
     activity: company.activity ?? null,
     trade_names: company.trade_names ?? [],
+    institutional_fallback: options.institutionalFallback === true,
+    sources: {
+      linkedin: opt.linkedin !== false,
+      facebook: opt.facebook !== false,
+      instagram: opt.facebook !== false,
+      registry: opt.registry !== false,
+      directories: opt.directories !== false,
+      domain_guess: opt.domainGuess !== false,
+      deep_crawl: opt.deepCrawl !== false,
+    },
   }, options.signal);
   if (tool) {
     trail.push(
       `osint worker: ${tool.emails.length} emails, ${tool.phones.length} phones, ${tool.people.length} people${tool.domain ? `, domain ${tool.domain}` : ""}`,
     );
     for (const t of tool.trail) trail.push(`worker: ${t}`);
+    if (tool.searchSummary && !tool.trail.includes(tool.searchSummary)) trail.push(`worker: ${tool.searchSummary}`);
     // Include raw execution sources for detailed provenance
     if (tool.rawExecutionSources && tool.rawExecutionSources.length > 0) {
       for (const src of tool.rawExecutionSources.slice(0, 10)) {
@@ -1831,13 +1901,38 @@ export async function gatherEvidence(
     texts.push(...tool.texts);
   }
   const joined = texts.join("\n");
-  const people = [...(tool?.people ?? []), ...registryPeople, ...collectPeople(joined)].filter(
-    (p, i, arr) => arr.findIndex((q) => q.name.toLowerCase() === p.name.toLowerCase()) === i,
-  );
+  // Placeholder names ("Direction - Company", "Administration"…) are not people:
+  // they are dropped here so they never drive scoring. The optional institutional
+  // label is applied after scoring, and only when the user turns it on.
+  const people = [...(tool?.people ?? []), ...registryPeople, ...collectPeople(joined)]
+    .filter((p) => !isInstitutionalName(p.name))
+    .filter((p, i, arr) => arr.findIndex((q) => q.name.toLowerCase() === p.name.toLowerCase()) === i);
+
+  // Older OSINT workers append name-permutation guesses (first.last@domain) to
+  // their email list and log "Permutator: Generated unique email for <name>".
+  // Those guesses are removed unless the address really appears on a page.
+  const workerGenerated = new Set<string>();
+  const permutationDomain = tool?.domain ?? domain;
+  if (tool && permutationDomain) {
+    const joinedLower = joined.toLowerCase();
+    for (const line of [...(tool.fullLog ?? []), ...tool.trail]) {
+      const m = /Permutator: Generated unique email for (.+)$/i.exec(line);
+      if (!m) continue;
+      for (const guess of workerPermutations(m[1]!.trim(), permutationDomain)) {
+        if (!joinedLower.includes(guess)) workerGenerated.add(guess);
+      }
+    }
+    if (workerGenerated.size) trail.push(`discarded worker-generated email guesses (never saved)`);
+    for (const p of people as { email?: string | null }[]) {
+      if (p.email && workerGenerated.has(p.email.toLowerCase())) p.email = null;
+    }
+  }
   const emails = Array.from(
     new Set([
-      ...(tool?.emails ?? []),
-      ...((tool?.people ?? []).map((p) => p.email).filter(Boolean) as string[]),
+      ...(tool?.emails ?? []).filter((e) => !workerGenerated.has(e.toLowerCase())),
+      ...((tool?.people ?? [])
+        .map((p) => p.email)
+        .filter((e): e is string => Boolean(e) && !workerGenerated.has(String(e).toLowerCase()))),
       ...collectEmails(joined, domain, company.clean_name || company.company_name),
     ]),
   );
@@ -1851,16 +1946,11 @@ export async function gatherEvidence(
   const finalAddress =
     address ?? tool?.address ?? extractAddress(joined, company.postal_code ?? null) ?? null;
 
-  const GENERIC_PREFIXES = ["info", "contact"];
-  const genericCandidates =
-    opt.allowGenericEmail && domain ? GENERIC_PREFIXES.map((g) => `${g}@${domain}`) : [];
-
-  // Build name patterns for every executive we found, not just the first one:
-  // this is what produces personal addresses instead of department mailboxes.
-  const patternCandidates =
-    opt.patternEmails && domain
-      ? Array.from(new Set(people.slice(0, 6).flatMap((p) => emailPatterns(p.name, domain)))).slice(0, 24)
-      : [];
+  // The system never fabricates addresses: no assumed info@ / contact@ mailbox
+  // and no first.last@domain permutations. Published generic mailboxes are
+  // already part of `emails` above.
+  const genericCandidates: string[] = [];
+  const patternCandidates: string[] = [];
 
 
   return {

@@ -1,14 +1,14 @@
 """
-RECYC-Contact-OSINT — Local & VPS Worker Engine (Windows / Linux / Colab / Production Ready)
+RECYC contact worker. Runs on Windows, Linux or Colab.
 
 Endpoints:
-  GET  /            -> health & statistics
-  GET  /health      -> health & statistics
-  POST /render      -> fetch one URL with a real browser (beats Cloudflare/JS sites)
-  POST /osint       -> comprehensive 9-stage OSINT + Reconnaissance on a company
-  POST /verify      -> reverse-verify an email/phone against a company (no AI)
-  POST /smtp/test   -> open a real SMTP session and log in (connection test)
-  POST /smtp/send   -> send one email through the configured SMTP server
+  GET  /            -> status
+  GET  /health      -> status
+  POST /render      -> load one page in Chromium (for JavaScript / Cloudflare sites)
+  POST /osint       -> look up one company: website, emails, phones, people
+  POST /verify      -> check an email or phone against a company
+  POST /smtp/test   -> test the SMTP login
+  POST /smtp/send   -> send one email
 
 Run:
   uvicorn main:app --host 0.0.0.0 --port 8000
@@ -32,7 +32,7 @@ from email.utils import formataddr, make_msgid
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 
-# Force Windows Proactor policy for async child processes (Playwright)
+# Playwright needs the Proactor loop on Windows
 if sys.platform == "win32":
     _orig_set_policy = asyncio.set_event_loop_policy
 
@@ -62,7 +62,7 @@ OSINT_TIMEOUT = max(30, min(300, int(os.environ.get("OSINT_TIMEOUT_SECONDS", "15
 SMTP_TIMEOUT = max(10, min(120, int(os.environ.get("SMTP_TIMEOUT_SECONDS", "30"))))
 MAX_OSINT_BROWSER_FALLBACKS = max(0, min(6, int(os.environ.get("MAX_OSINT_BROWSER_FALLBACKS", "2"))))
 
-# Free Search API Keys (Zero Cost, No Scraping/Captchas)
+# Optional search API keys
 BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "").strip()
 GOOGLE_CSE_KEY = os.environ.get("GOOGLE_CSE_KEY", "").strip()
 GOOGLE_CSE_CX = os.environ.get("GOOGLE_CSE_CX", "").strip()
@@ -126,7 +126,7 @@ STATIC_ASSET_EXTENSIONS = (
     ".woff", ".woff2", ".ttf", ".eot", ".webmanifest", ".map", ".js"
 )
 
-# Directory / review portals & third-party ordering platforms — never accept these as a company's official domain.
+# Directories, review sites and ordering platforms: never a company's own website.
 DIRECTORY_DOMAINS = (
     "restaurantguru.com", "yelp.com", "yelp.ca", "tripadvisor.com", "tripadvisor.ca",
     "yellowpages.ca", "pagesjaunes.ca", "canada411.ca", "goldbook.ca", "411.ca",
@@ -161,13 +161,13 @@ FOREIGN_LOCATION_RE = re.compile(
 
 
 def is_directory_host(host: str) -> bool:
-    """Returns True when `host` is a known directory / review portal."""
+    """Directory or review site?"""
     host = host.lower().replace("www.", "")
     return any(host == d or host.endswith("." + d) for d in DIRECTORY_DOMAINS)
 
 
 def name_matches_host(company_name: str, trade_names: List[str], host: str) -> bool:
-    """True when the company (or one of its trade names) plausibly matches the hostname."""
+    """Does the host name look like the company name or one of its trade names?"""
     host = host.lower().replace("www.", "")
     base = host.split(".")[0].replace("-", "").replace("_", "")
     if not base or len(base) < 3:
@@ -186,12 +186,12 @@ def name_matches_host(company_name: str, trade_names: List[str], host: str) -> b
         head = token[:max(5, min(8, len(token)))]
         if base.startswith(head) or head.startswith(base[:6]):
             return True
-        # Check individual significant words (e.g. 'brises', 'ntetemuk')
+        # single words: 'brises', 'ntetemuk'
         words = [w for w in re.split(r"[^a-z0-9]+", clean) if len(w) >= 4 and w not in ("centre", "groupe", "services", "solutions", "canada", "quebec")]
         for w in words:
             if w in base or (len(base) >= 5 and base in w):
                 return True
-        # Check acronym windows (e.g. 'vdb' from 'val des brises')
+        # initials: 'vdb' for 'val des brises'
         raw_words = [w for w in re.split(r"[^a-z0-9]+", clean) if w]
         for n in (3, 4):
             for i in range(len(raw_words) - n + 1):
@@ -202,7 +202,7 @@ def name_matches_host(company_name: str, trade_names: List[str], host: str) -> b
 
 
 def dns_resolves(host: str) -> bool:
-    """Instant local/DNS address lookup in 5ms without scraping."""
+    """True if the name resolves in DNS."""
     if not host or "." not in host:
         return False
     try:
@@ -225,7 +225,7 @@ GENERIC_BUSINESS_WORDS = {
 
 
 def guess_domains(name: str) -> List[str]:
-    """Generates candidate domains from company name for direct DNS probing."""
+    """A few name.ca / name.com guesses for the company name."""
     clean = deaccent(LEGAL_SUFFIX_RE.sub(" ", name).strip().lower())
     toks = [t for t in re.split(r"[^a-z0-9]+", clean) if len(t) >= 3 and t not in ("des", "les", "aux", "pour", "the", "and", "par", "inc", "ltee")]
     if not toks:
@@ -250,8 +250,7 @@ def guess_domains(name: str) -> List[str]:
 
 
 def extract_outbound_company_links(html: str, company_name: str, trade_names: List[str]) -> List[str]:
-    """From a directory listing page, extract outbound <a> links whose host
-    resembles the company name — these are likely the official website."""
+    """Links on a directory page that point to a site named like the company."""
     if not html:
         return []
     soup = BeautifulSoup(html, "html.parser")
@@ -273,7 +272,7 @@ def extract_outbound_company_links(html: str, company_name: str, trade_names: Li
     return outbound[:5]
 
 
-# Optional Stealth integration
+# playwright-stealth if installed
 try:
     from playwright_stealth import Stealth
     _STEALTH_V2 = Stealth()
@@ -344,11 +343,11 @@ async def lifespan(app: FastAPI):
 
     try:
         await ensure_browser(app)
-        print("🚀 [STARTUP] Playwright Chromium browser initialized successfully.", flush=True)
+        print("[STARTUP] Playwright Chromium browser initialized successfully.", flush=True)
     except Exception as e:
-        print(f"⚠️ [STARTUP] Warning: Playwright pre-launch warning ({e}). Will attempt on demand.", flush=True)
+        print(f"[STARTUP] Warning: Playwright pre-launch warning ({e}). Will attempt on demand.", flush=True)
 
-    print(f"🌟 [WORKER ONLINE] Auth secret: {'enabled' if WORKER_SECRET else 'none'}", flush=True)
+    print(f"[WORKER ONLINE] Auth secret: {'enabled' if WORKER_SECRET else 'none'}", flush=True)
     print(f"   Max browser workers: {MAX_BROWSER_PAGES} | Render timeout: {RENDER_TIMEOUT}s | OSINT timeout: {OSINT_TIMEOUT}s\n", flush=True)
 
     yield
@@ -414,23 +413,23 @@ async def render(body: RenderIn, x_worker_secret: Optional[str] = Header(None)):
     verify_auth(x_worker_secret)
     app.state.stats["queued"] += 1
     t0 = time.time()
-    print(f"🌐 [RENDER] Request received for: {body.url[:90]}", flush=True)
+    print(f"[RENDER] Request received for: {body.url[:90]}", flush=True)
     try:
         res = await asyncio.wait_for(_render_impl(body), timeout=RENDER_TIMEOUT)
         dur = round((time.time() - t0) * 1000)
         if res.get("ok"):
             html_len = len(res.get("html", ""))
-            print(f"✅ [RENDER] Success: {body.url[:70]} ({html_len:,} chars in {dur}ms)", flush=True)
+            print(f"[RENDER] Success: {body.url[:70]} ({html_len:,} chars in {dur}ms)", flush=True)
         else:
-            print(f"⚠️ [RENDER] Failed: {body.url[:70]} -> {res.get('error')}", flush=True)
+            print(f"[RENDER] Failed: {body.url[:70]} -> {res.get('error')}", flush=True)
         return res
     except asyncio.TimeoutError:
         app.state.stats["failed"] += 1
-        print(f"⏱️ [RENDER] Timeout after {RENDER_TIMEOUT}s for: {body.url[:70]}", flush=True)
+        print(f"⏱[RENDER] Timeout after {RENDER_TIMEOUT}s for: {body.url[:70]}", flush=True)
         return {"ok": False, "status": 0, "url": body.url, "error": f"render deadline exceeded ({RENDER_TIMEOUT}s)", "html": "", "text": ""}
     except Exception as e:
         app.state.stats["failed"] += 1
-        print(f"❌ [RENDER] Exception for {body.url[:70]}: {e}", flush=True)
+        print(f"[RENDER] Exception for {body.url[:70]}: {e}", flush=True)
         return {"ok": False, "status": 0, "url": body.url, "error": str(e), "html": "", "text": ""}
     finally:
         app.state.stats["queued"] = max(0, app.state.stats["queued"] - 1)
@@ -455,7 +454,7 @@ async def _render_impl(body: RenderIn):
         return {"ok": False, "status": 0, "url": body.url, "error": "net::ERR_NAME_NOT_RESOLVED", "html": "", "text": ""}
 
     if is_search_engine_url(body.url):
-        # Fast path for search engine queries — never launch Chromium for search queries!
+        # search result pages: plain HTTP only
         try:
             async with httpx.AsyncClient(
                 timeout=12,
@@ -515,7 +514,7 @@ async def _render_impl(body: RenderIn):
                 app.state.stats["completed"] += 1
                 return {"ok": False, "status": 404, "url": page.url, "error": "Not Found (404)", "html": "", "text": ""}
 
-            # Interstitial check (up to 4 checks = ~3 seconds max)
+            # wait for "checking your browser" pages (max ~3 s)
             for _ in range(4):
                 html_check = await page.content()
                 title_check = (await page.title()) or ""
@@ -525,7 +524,7 @@ async def _render_impl(body: RenderIn):
                     break
                 await page.wait_for_timeout(800)
 
-            # Fast in-page JavaScript evaluation to click reveal / show email buttons in <10ms
+            # click "show email" / "afficher" buttons
             with suppress(Exception):
                 await page.evaluate("""() => {
                     const targets = ['show email', 'show phone', 'reveal', 'afficher', 'voir le courriel', 'voir le numéro', 'contact'];
@@ -569,7 +568,7 @@ async def _render_impl(body: RenderIn):
 
 
 async def _search_google_maps_impl(query: str) -> Dict[str, Any]:
-    """Fast, lightweight Google Maps place reconnaissance on Chromium."""
+    """Address, phone and website of the Google Maps place."""
     async with app.state.lock:
         context = None
         page = None
@@ -602,7 +601,7 @@ async def _search_google_maps_impl(query: str) -> Dict[str, Any]:
             await page.goto(url, wait_until="domcontentloaded", timeout=14000)
             await page.wait_for_timeout(2500)
 
-            # Dismiss Google consent dialog if present
+            # cookie consent
             for consent_sel in [
                 "button[aria-label*='Tout refuser']", "button[aria-label*='Reject all']",
                 "button:has-text('Tout refuser')", "button:has-text('Reject all')",
@@ -686,24 +685,24 @@ def unmask_cloudflare_emails(html: str) -> str:
     return html
 
 
-# ---------------------------------------------------------------- Advanced OSINT & Clean Markdown Modules
+# ---------------------------------------------------------------- Page text
 def clean_html_to_markdown(raw_html: str) -> str:
-    """Strips noisy layout tags, scripts, and attributes, returning clean structured Markdown."""
+    """Page HTML -> readable text (Markdown)."""
     if not raw_html:
         return ""
     try:
         raw_html = unmask_cloudflare_emails(raw_html)
         soup = BeautifulSoup(raw_html, "html.parser")
 
-        # 1. Decompose non-semantic and structural noise tags
+        # drop scripts, menus, footers...
         for noise_tag in soup(["script", "style", "nav", "header", "footer", "aside", "noscript", "svg", "form"]):
             noise_tag.decompose()
 
-        # 2. Strip noise attributes, preserving essential references
+        # keep only href / src
         for tag in soup.find_all(True):
             tag.attrs = {key: val for key, val in tag.attrs.items() if key in ["href", "src"]}
 
-        # 3. Convert to clean Markdown
+        
         converter = html2text.HTML2Text()
         converter.ignore_links = False
         converter.ignore_images = True
@@ -726,6 +725,13 @@ async def fetch_text(url: str, wait_ms: int = 900, allow_browser: bool = True) -
                 return {"html": "", "url": str(r.url), "ok": False, "status": 404}
             if r.status_code < 400 and len(r.text) > 200 and "Just a moment" not in r.text:
                 return {"html": unmask_cloudflare_emails(r.text), "url": str(r.url), "ok": True, "status": r.status_code}
+            # tiny page that only redirects with JavaScript / meta refresh (obox.group -> /fr)
+            target = script_redirect_target(r.text, str(r.url)) if WORKER_EXTRAS and r.status_code < 400 else None
+            if target:
+                r2 = await client.get(target)
+                if r2.status_code < 400 and len(r2.text) > 200 and "Just a moment" not in r2.text:
+                    return {"html": unmask_cloudflare_emails(r2.text), "url": str(r2.url), "ok": True,
+                            "status": r2.status_code}
     except Exception:
         pass
     if not allow_browser:
@@ -737,6 +743,23 @@ async def fetch_text(url: str, wait_ms: int = 900, allow_browser: bool = True) -
         "ok": out.get("ok", False),
         "status": out.get("status", 200 if out.get("ok") else 0),
     }
+
+
+_SCRIPT_REDIRECT_RE = re.compile(
+    r"""(?:location\.href|window\.location(?:\.href)?|location\.replace|location\.assign)\s*(?:=|\()\s*["']([^"']+)["']"""
+    r"""|<meta[^>]+http-equiv=["']?refresh["']?[^>]*?url=['"]?([^"'>\s]+)""",
+    re.IGNORECASE,
+)
+
+
+def script_redirect_target(html: str, base_url: str) -> Optional[str]:
+    if not html or len(html) > 3000:
+        return None
+    m = _SCRIPT_REDIRECT_RE.search(html)
+    if not m:
+        return None
+    target = urljoin(base_url, (m.group(1) or m.group(2) or "").strip())
+    return target if target.startswith("http") and target != base_url else None
 
 
 def deaccent(s: str) -> str:
@@ -773,6 +796,8 @@ def clean_emails(raw: List[str]) -> List[str]:
         if any(b in e for b in BAD_EMAIL_HINTS) or e in seen:
             continue
         if any(e.startswith(p) for p in DUMMY_EMAIL_PREFIXES):
+            continue
+        if WORKER_EXTRAS and not extras_email_ok(e):
             continue
         seen.add(e)
         cleaned.append(e)
@@ -832,7 +857,7 @@ NON_NAME_WORDS = {
     "firefox", "browser", "apple", "google", "android", "ios", "adobe", "linux", "ubuntu",
     "login", "signin", "signup", "subscribe", "newsletter", "feedback", "support", "help",
     "careers", "jobs", "press", "media", "news",
-    # Business, technical, and trade domains to prevent non-human false positives
+    # business / technical words
     "rotating", "equipment", "specialist", "specialists", "millwright", "machinist", "machinists",
     "mechanic", "mechanics", "engineering", "engineer", "engineers", "industrial", "precision",
     "maintenance", "technologies", "technology", "solutions", "service", "products", "product",
@@ -851,15 +876,15 @@ NON_NAME_WORDS = {
     "témoignages", "reviews", "avis", "faq", "heures", "hours", "horaire", "schedule", "location",
     "emplacement", "adresse", "address", "telephone", "téléphone", "courriel", "email", "contactez",
     "suivez", "follow", "social",
-    # Financial, currency and market terms to reject market ticker / forex leakage
+    # finance words (tickers, currencies)
     "rupiah", "rupee", "dollar", "euro", "indonesian", "currency", "currencies",
     "devises", "taux", "bourse", "action", "actions", "capital", "banque", "monnaie",
     "monetaire", "monétaire", "exchange", "trading", "crypto", "bitcoin", "ethereum",
-    # International, diplomatic, and governmental organizations / foreign entities
+    # organisations, countries
     "fonds", "international", "internationale", "organisation", "organization", "fmi", "imf",
     "onu", "kosovo", "pristina", "serbie", "albanie", "parlement", "gouvernement",
     "ministere", "ministère", "republique", "république",
-    # Inquiries, demands, orders, generic department keywords
+    # department words
     "inquiries", "inquiry", "requests", "request", "demandes", "demande", "soumissions",
     "soumission", "commandes", "commande", "questions", "question", "reponse", "reponses"
 }
@@ -931,7 +956,7 @@ def is_valid_person_name(name: str) -> bool:
 
 
 def derive_executive_from_email(email: str, domain: str) -> Optional[Dict[str, str]]:
-    """Derive plausible executive person name from an email address on the company's verified domain."""
+    """Name of the person behind an address on the company domain (jdalton@ -> J. Dalton)."""
     if not email or "@" not in email:
         return None
     local, em_domain = email.split("@", 1)
@@ -944,12 +969,14 @@ def derive_executive_from_email(email: str, domain: str) -> Optional[Dict[str, s
         return None
     if any(w in local for w in DEPARTMENT_WORDS):
         return None
+    if WORKER_EXTRAS and (is_role_mailbox_local(local) or mailbox_is_not_a_person(local, domain)):
+        return None
 
-    # Check if local part is a single known first name (e.g. michel@anipak.ca, paul@bargesmatane.com)
+    # just a first name: michel@anipak.ca
     if local in COMMON_FIRST_NAMES:
         return {"name": local.capitalize(), "title": "Direction / Contact Exécutif", "email": email}
 
-    # Pattern 1: first.last or first_last or first-last
+    # first.last / first_last / first-last
     m_split = re.match(r"^([a-z]{2,})[._\-]([a-z]{2,})$", local)
     if m_split:
         f_raw, l_raw = m_split.group(1), m_split.group(2)
@@ -959,10 +986,12 @@ def derive_executive_from_email(email: str, domain: str) -> Optional[Dict[str, s
             full_name = f"{f_raw.capitalize()} {l_raw.capitalize()}"
             return {"name": full_name, "title": "Direction / Contact Exécutif", "email": email}
 
-    # Pattern 2: [initial][lastname] (e.g., nriendeau -> N. Riendeau)
+    # initial + last name: nriendeau
     m_init = re.match(r"^([a-z])([a-z]{3,})$", local)
     if m_init:
         init, surname = m_init.group(1).upper(), m_init.group(2).lower()
+        if WORKER_EXTRAS and not plausible_surname(surname):
+            return None
         if (surname not in NON_NAME_WORDS and
             not any(w in surname for w in DEPARTMENT_WORDS) and
             not any(surname.startswith(g.replace("@", "")) for g in GENERIC_PREFIXES)):
@@ -980,7 +1009,7 @@ def extract_people_from_dom(html: str) -> List[Dict[str, Any]]:
         results = []
         seen = set()
 
-        # 1. Specialized Executive, Leadership & Staff Card Containers
+        # staff / team cards
         selectors = [
             "[data-ux='ContentCard']", "[data-ux='Card']",
             ".people__item", ".team__item", ".team-member", ".team-card", ".person-card",
@@ -1031,7 +1060,7 @@ def extract_people_from_dom(html: str) -> List[Dict[str, Any]]:
                 "phone": phone
             })
 
-        # 2. Dedicated Staff & Doctor Profile Links (e.g. /staff/dr-anthony-mikhayel)
+        # profile links: /staff/dr-anthony-mikhayel
         staff_links = soup.find_all("a", href=re.compile(r"/(?:staff|equipe|team|dr-|people|leadership)/", re.I))
         for a in staff_links:
             link_text = a.get_text(" ", strip=True)
@@ -1053,7 +1082,7 @@ def extract_people_from_dom(html: str) -> List[Dict[str, Any]]:
                 "phone": None
             })
 
-        # 3. Direct Mailto Containers: Check parent container for person names
+        # mailto links: look for a name next to them
         for mail_a in soup.select('a[href^="mailto:"]'):
             raw_href = mail_a.get("href", "")
             cleaned_email = raw_href.replace("mailto:", "").split("?")[0].strip().lower()
@@ -1106,7 +1135,7 @@ def extract_people_from_markdown(text: str) -> List[Dict[str, str]]:
         r"Dentiste|Chirurgien(?:ne)?(?:\s+Dentiste)?|Docteur(?:e)?|Dr|Médecin|Avocat(?:e)?|Notaire|Comptable|Gestionnaire)"
     )
 
-    # 1. Inline pattern: "Name, Title" or "Title: Name"
+    # "Name, Title" or "Title: Name" on one line
     pats = [
         re.compile(rf"{name_pat}[ \t]*[,–—\-][ \t]*((?i:{title_words}))"),
         re.compile(rf"((?i:{title_words}))[ \t]*[:,–—\-][ \t]*{name_pat}"),
@@ -1123,7 +1152,7 @@ def extract_people_from_markdown(text: str) -> List[Dict[str, str]]:
                 seen.add(clean_norm)
                 results.append({"name": clean_name, "title": raw_title})
 
-    # Narrative sentence extraction (e.g. "Founded by President and Owner Kevin Lachance", "Fondé par Christian Rock")
+    # sentences: "Fondé par Christian Rock"
     title_single = (
         r"(?:Président(?:e)?|Vice[- ]Président(?:e)?|Direct(?:eur|rice)|Propriétaire|Fondat(?:eur|rice)|"
         r"Associé(?:e)?|Gérant(?:e)?|Administrat(?:eur|rice)|DG|PDG|Chief Executive Officer|CEO|CFO|COO|"
@@ -1156,7 +1185,7 @@ def extract_people_from_markdown(text: str) -> List[Dict[str, str]]:
                 seen.add(norm)
                 results.append({"name": clean_n, "title": raw_t or "Fondateur / Dirigeant"})
 
-    # 2. Multi-line pattern: Name on line N, Title on line N+1..N+5, OR Title on line N, Name on line N+1..N+4
+    # name and title on nearby lines
     lines = [l.strip() for l in text.split("\n") if l.strip()]
     title_sub_re = re.compile(rf"\b({title_words})\b", re.I)
 
@@ -1165,7 +1194,7 @@ def extract_people_from_markdown(text: str) -> List[Dict[str, str]]:
         raw_name = re.sub(r"^\[([^\]]+)\].*$", r"\1", raw_name).strip()
         clean_name = clean_person_name(raw_name)
 
-        # Case A: Name on line i, Title on line i+1..i+5
+        # name first
         if is_valid_person_name(clean_name):
             clean_norm = clean_name.lower()
             if clean_norm not in seen:
@@ -1198,7 +1227,7 @@ def extract_people_from_markdown(text: str) -> List[Dict[str, str]]:
                         item["email"] = matched_email
                     results.append(item)
 
-        # Case B: Title on line i, Name on line i+1..i+4 (e.g. "Président \n Christian Rock")
+        # title first
         title_only_match = re.match(rf"^\s*({title_words})\s*$", line, re.I)
         if title_only_match:
             found_title = title_only_match.group(1).strip()
@@ -1243,9 +1272,9 @@ def mx_ok(domain: str) -> bool:
             return False
 
 
-# --- SpiderFoot Module: Passive DNS & Mail Infrastructure Profiling ---
+# --- DNS: who hosts the mail
 async def spiderfoot_recon_domain(domain: str) -> Dict[str, Any]:
-    """Inspects MX, SPF, TXT records to discover corporate mail vendors and aliases without sending packets."""
+    """MX / SPF / TXT records -> mail provider."""
     recon = {"mx_records": [], "spf": None, "mail_provider": "Unknown"}
     try:
         import dns.resolver
@@ -1273,9 +1302,9 @@ async def spiderfoot_recon_domain(domain: str) -> Dict[str, Any]:
     return recon
 
 
-# --- theHarvester Module: Passive Search & Certificate Transparency Harvester ---
+# --- Certificate logs (crt.sh) and search results for the domain
 async def harvester_passive_discovery(domain: str, company_name: str) -> Tuple[List[str], List[str]]:
-    """Mines public search indexes and certificate registries for unlisted emails and subdomains."""
+    """Emails and subdomains seen in crt.sh and search results."""
     discovered_emails: List[str] = []
     discovered_subdomains: List[str] = []
 
@@ -1306,9 +1335,9 @@ async def harvester_passive_discovery(domain: str, company_name: str) -> Tuple[L
     return clean_emails(discovered_emails), discovered_subdomains[:8]
 
 
-# --- Email Pattern Permutator Module ---
+# --- Name -> address guesses (off when the web app asks for found emails only)
 def generate_candidate_permutations(exec_name: str, domain: str) -> List[str]:
-    """Generates standard corporate email candidates for executive names."""
+    """first.last@, flast@ ... for a name."""
     if not exec_name or not domain:
         return []
     clean = deaccent(exec_name)
@@ -1329,7 +1358,7 @@ def generate_candidate_permutations(exec_name: str, domain: str) -> List[str]:
 
 
 def decode_bing_u(u_val: str) -> Optional[str]:
-    """Decodes Bing redirect parameter u=a1<base64> into direct destination URL."""
+    """Bing u=a1<base64> -> real URL."""
     if u_val.startswith("a1"):
         b64 = u_val[2:] + "=" * ((4 - len(u_val[2:]) % 4) % 4)
         try:
@@ -1340,7 +1369,7 @@ def decode_bing_u(u_val: str) -> Optional[str]:
 
 
 def _extract_search_links(html: str, link_filter=None) -> List[str]:
-    """Extracts and unmasks destination URLs from search engine result pages."""
+    """Result links from a search page."""
     if not html:
         return []
     soup = BeautifulSoup(html, "html.parser")
@@ -1395,7 +1424,7 @@ def _extract_search_links(html: str, link_filter=None) -> List[str]:
 
 
 async def search(query_or_url: str, link_filter=None, allow_browser: bool = True) -> List[str]:
-    """Multi-engine search querying Brave API, Google CSE, DuckDuckGo, Bing, and Yahoo with automatic failover."""
+    """Try the search engines in turn until one gives enough links."""
     parsed = urlparse(query_or_url)
     qs = parse_qs(parsed.query)
     q = qs.get("q", [""])[0] or qs.get("p", [""])[0]
@@ -1405,7 +1434,25 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
     clean_q = q or query_or_url
     results: List[str] = []
 
-    # 0. Brave Search API (2,000 free queries/month, clean JSON, zero CAPTCHA on Colab)
+    # own SearXNG if SEARXNG_URL is set
+    if WORKER_EXTRAS and SEARXNG_URL and _engine_allowed("searxng"):
+        try:
+            async with httpx.AsyncClient(timeout=_search_timeout(), headers={"User-Agent": UA}) as client:
+                r = await client.get(f"{SEARXNG_URL}/search",
+                                     params={"q": clean_q, "format": "json", "language": "fr-CA"})
+                found_before = len(results)
+                if r.status_code == 200:
+                    for it in (r.json().get("results") or [])[:25]:
+                        u = it.get("url") or ""
+                        host = urlparse(u).netloc.lower().replace("www.", "")
+                        if (u.startswith("http") and host and not any(b in host for b in BAD_HOSTS)
+                                and (not link_filter or link_filter(u)) and u not in results):
+                            results.append(u)
+                _engine_answered("searxng", r.status_code, len(results) - found_before)
+        except Exception as e:
+            _engine_failed("searxng", e)
+
+    # Brave API (BRAVE_API_KEY)
     if BRAVE_API_KEY:
         try:
             async with httpx.AsyncClient(timeout=3.5) as client:
@@ -1425,7 +1472,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
         except Exception:
             pass
 
-    # 0b. Google Custom Search JSON API (100 free queries/day)
+    # Google CSE (GOOGLE_CSE_KEY + GOOGLE_CSE_CX)
     if GOOGLE_CSE_KEY and GOOGLE_CSE_CX and len(results) < 5:
         try:
             async with httpx.AsyncClient(timeout=3.5) as client:
@@ -1443,59 +1490,95 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
         except Exception:
             pass
 
-    # 1. DuckDuckGo HTML endpoint with clean Firefox User-Agent (avoids 202 challenge)
-    if len(results) < 5:
+    # DuckDuckGo html
+    if len(results) < 5 and _engine_allowed("duckduckgo"):
         ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(clean_q)}"
         try:
             async with httpx.AsyncClient(
-                timeout=3.5, follow_redirects=True,
+                timeout=_search_timeout(), follow_redirects=True,
                 headers={"User-Agent": UA_SEARCH, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
             ) as client:
                 r = await client.get(ddg_url)
+                found_before = len(results)
                 if r.status_code == 200:
                     for l in _extract_search_links(r.text, link_filter):
                         if l not in results:
                             results.append(l)
-        except Exception:
-            pass
+                _engine_answered("duckduckgo", r.status_code, len(results) - found_before)
+        except Exception as e:
+            _engine_failed("duckduckgo", e)
 
-    # 2. Bing endpoint (essential fallback for Canadian index coverage)
-    if len(results) < 5:
+    # Bing
+    if len(results) < 5 and _engine_allowed("bing"):
         bing_url = f"https://www.bing.com/search?q={quote_plus(clean_q)}&cc=CA&setlang=fr"
         try:
             async with httpx.AsyncClient(
-                timeout=3.5, follow_redirects=True,
+                timeout=_search_timeout(), follow_redirects=True,
                 headers={"User-Agent": UA, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
             ) as client:
                 r = await client.get(bing_url)
+                found_before = len(results)
                 if r.status_code == 200:
                     for l in _extract_search_links(r.text, link_filter):
                         if l not in results:
                             results.append(l)
-        except Exception:
-            pass
+                _engine_answered("bing", r.status_code, len(results) - found_before)
+        except Exception as e:
+            _engine_failed("bing", e)
 
-    # 3. Yahoo endpoint
-    if len(results) < 5:
+    # Yahoo
+    if len(results) < 5 and _engine_allowed("yahoo"):
         yahoo_url = f"https://ca.search.yahoo.com/search?p={quote_plus(clean_q)}"
         try:
             async with httpx.AsyncClient(
-                timeout=3.5, follow_redirects=True,
+                timeout=_search_timeout(), follow_redirects=True,
                 headers={"User-Agent": UA, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
             ) as client:
                 r = await client.get(yahoo_url)
+                found_before = len(results)
                 if r.status_code == 200:
                     for l in _extract_search_links(r.text, link_filter):
                         if l not in results:
                             results.append(l)
-        except Exception:
-            pass
+                _engine_answered("yahoo", r.status_code, len(results) - found_before)
+        except Exception as e:
+            _engine_failed("yahoo", e)
+
+    # Mojeek, Brave (no key) if still short
+    if WORKER_EXTRAS:
+        for engine, engine_url, own_host in (
+            ("mojeek", f"https://www.mojeek.com/search?q={quote_plus(clean_q)}", "mojeek."),
+            ("brave", f"https://search.brave.com/search?q={quote_plus(clean_q)}&source=web", "brave.com"),
+        ):
+            if len(results) >= 5 or not _engine_allowed(engine):
+                continue
+
+            def _engine_filter(href, _own=own_host, _f=link_filter):
+                h = urlparse(href).netloc.lower()
+                if _own in h or any(x in h for x in SEARCH_ENGINE_NOISE_HOSTS):
+                    return False
+                return not _f or _f(href)
+
+            try:
+                async with httpx.AsyncClient(
+                    timeout=_search_timeout(), follow_redirects=True,
+                    headers={"User-Agent": UA, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
+                ) as client:
+                    r = await client.get(engine_url)
+                    found_before = len(results)
+                    if r.status_code == 200:
+                        for l in _extract_search_links(r.text, _engine_filter):
+                            if l not in results:
+                                results.append(l)
+                    _engine_answered(engine, r.status_code, len(results) - found_before)
+            except Exception as e:
+                _engine_failed(engine, e)
 
     return results[:25]
 
 
 def activity_matches(page_text: str, activity: Optional[str]) -> bool:
-    """Returns False when page content strongly contradicts the company's registered economic activity."""
+    """False when the page clearly talks about another line of business."""
     if not activity or len(activity) < 4:
         return True
     stopwords = {"services", "fourniture", "commerce", "autre", "autres", "vente", "activite", "activités", "generale", "générale", "d'autres", "detail", "détail"}
@@ -1607,12 +1690,585 @@ class VerifyIn(BaseModel):
 @app.post("/verify")
 async def verify(body: VerifyIn, x_worker_secret: Optional[str] = Header(None)):
     verify_auth(x_worker_secret)
-    print(f"🔍 [VERIFY] Checking {body.kind}: '{body.value}' for '{body.company}'", flush=True)
+    print(f"[VERIFY] Checking {body.kind}: '{body.value}' for '{body.company}'", flush=True)
     result = await reverse_check(body.value, body.kind, body.company, body.neq, body.domain)
     if body.kind == "email" and "@" in body.value:
         result["mx"] = mx_ok(body.value.split("@")[-1])
     print(f"   [VERIFY] Result: matched={result.get('matched')} (confirmations={result.get('confirmations')})", flush=True)
     return {"ok": True, **result}
+
+
+# ---------------------------------------------------------------- Extras
+# WORKER_EXTRAS=0 turns everything below off and the worker behaves like the
+# first version.
+WORKER_EXTRAS = os.environ.get("WORKER_EXTRAS", "1") != "0"
+SEARXNG_URL = os.environ.get("SEARXNG_URL", "").strip().rstrip("/")
+COMMON_CONTACT_PATHS = ("/contact", "/contactez-nous", "/nous-joindre", "/a-propos", "/equipe", "/about", "/about-us", "/team")
+
+# --- search engine timeouts, skipping dead engines, per-company counts
+import contextvars
+
+SEARCH_TIMEOUT = max(3.5, float(os.environ.get("SEARCH_TIMEOUT_SECONDS", "8")))
+_engine_health: Dict[str, Dict[str, float]] = {}
+_search_stats: "contextvars.ContextVar[Optional[Dict[str, Dict[str, int]]]]" = contextvars.ContextVar(
+    "recyc_search_stats", default=None)
+
+
+def _search_timeout() -> float:
+    return SEARCH_TIMEOUT if WORKER_EXTRAS else 3.5
+
+
+def _stat(engine: str, key: str, n: int = 1) -> None:
+    stats = _search_stats.get()
+    if stats is not None:
+        row = stats.setdefault(engine, {"calls": 0, "links": 0, "empty": 0, "http_error": 0,
+                                        "timeout": 0, "unreachable": 0, "skipped": 0})
+        row[key] = row.get(key, 0) + n
+
+
+def _engine_allowed(engine: str) -> bool:
+    if not WORKER_EXTRAS:
+        return True
+    h = _engine_health.get(engine)
+    if h and h.get("skip_until", 0) > time.time():
+        _stat(engine, "skipped")
+        return False
+    return True
+
+
+def _engine_answered(engine: str, status: int, new_links: int) -> None:
+    if not WORKER_EXTRAS:
+        return
+    _engine_health.pop(engine, None)
+    _stat(engine, "calls")
+    _stat(engine, "links", new_links)
+    if status != 200:
+        _stat(engine, "http_error")
+    elif new_links == 0:
+        _stat(engine, "empty")
+
+
+def _engine_failed(engine: str, error: Exception) -> None:
+    if not WORKER_EXTRAS:
+        return
+    _stat(engine, "calls")
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
+        _stat(engine, "unreachable")
+        h = _engine_health.setdefault(engine, {"fails": 0, "skip_until": 0})
+        h["fails"] += 1
+        if h["fails"] >= 3:  # e.g. blocked on this network: stop wasting time for 10 min
+            h["fails"], h["skip_until"] = 0, time.time() + 600
+            print(f"   [SEARCH] {engine} cannot be reached from this network - skipped for 10 min", flush=True)
+    elif isinstance(error, httpx.TimeoutException):
+        _stat(engine, "timeout")
+    else:
+        _stat(engine, "http_error")
+
+
+def search_summary(stats: Optional[Dict[str, Dict[str, int]]]) -> Optional[str]:
+    """One log line: what each engine returned for this company."""
+    if not stats:
+        return None
+    parts, total = [], 0
+    for engine, r in stats.items():
+        total += r.get("links", 0)
+        bits = [f"{r.get('calls', 0)} searches", f"{r.get('links', 0)} links"]
+        for key, label in (("empty", "no results"), ("unreachable", "unreachable"), ("timeout", "too slow"),
+                           ("http_error", "errors"), ("skipped", "skipped")):
+            if r.get(key):
+                bits.append(f"{r[key]} {label}")
+        parts.append(f"{engine}: " + ", ".join(bits))
+    line = "Search engines -> " + " | ".join(parts)
+    if total == 0:
+        line += " | NO search results at all: this network is probably blocked or throttled by the search engines"
+    return line
+
+
+# --- Quebec / Canada
+FOREIGN_TLDS_OK = {"ca", "co", "io", "ai", "me", "tv", "app", "biz", "info", "net", "org", "com", "quebec"}
+FOREIGN_SIGNAL_RE = re.compile(
+    r"(\+\s?(?:44|33|49|61|64|353|34|39|31|32|41|91|86)\b[\s\d().-]{6,}"   # UK/EU/AU/IN/CN phone numbers
+    r"|\b(?:united kingdom|england|scotland|wales|royaume-uni|deutschland|nederland|australia)\b"
+    r"|\b[A-Z]{1,2}\d[A-Z\d]?\s\d[A-Z]{2}\b)",                                # UK postcodes (EC2A 4NE)
+    re.IGNORECASE,
+)
+QUEBEC_SIGNAL_RE = re.compile(
+    r"(\b[GHJ]\d[A-Z][\s-]?\d[A-Z]\d\b"                                      # Quebec postal codes
+    r"|\(?\b(?:418|581|367|450|579|514|438|819|873)\)?[\s.-]?\d{3}[\s.-]?\d{4}\b"  # Quebec phone numbers
+    r"|\bqu[ée]bec\b|\bmontr[ée]al\b|\bQC\b)",
+    re.IGNORECASE,
+)
+CANADA_POSTAL_RE = re.compile(r"\b[ABCEGHJ-NPRSTVXY]\d[A-Z][\s-]?\d[A-Z]\d\b", re.IGNORECASE)
+FOREIGN_LOCALE_SEGMENTS = {
+    "de", "es", "it", "nl", "pt", "pl", "sv", "da", "fi", "no", "ru", "ja", "zh", "ko", "ar", "tr", "cs",
+    "en-gb", "en-uk", "uk", "en-au", "en-us", "fr-fr", "fr-be", "fr-ch", "de-de", "de-ch", "es-es", "it-it",
+    "nl-nl", "pt-br", "pt-pt", "zh-cn", "ja-jp",
+}
+
+
+def foreign_site_reason(domain: str, page_text: str) -> Optional[str]:
+    """Reason a site looks foreign, or None."""
+    host = (domain or "").lower()
+    tld = host.rsplit(".", 1)[-1] if "." in host else ""
+    if tld and tld not in FOREIGN_TLDS_OK and (len(tld) == 2 or host.endswith((".co.uk", ".com.au"))):
+        return f"foreign country domain (.{tld})"
+    text = page_text or ""
+    foreign = FOREIGN_SIGNAL_RE.findall(text)
+    if foreign and not QUEBEC_SIGNAL_RE.search(text) and not CANADA_POSTAL_RE.search(text) \
+            and not CANADA_RE.search(text):
+        return f"site shows foreign addresses/phones ({str(foreign[0]).strip()[:30]}) and nothing in Quebec/Canada"
+    return None
+
+
+def is_foreign_locale_path(url: str) -> bool:
+    """/de/, /en-gb/ ... sections of international sites."""
+    first = urlparse(url).path.strip("/").split("/", 1)[0].lower()
+    return first in FOREIGN_LOCALE_SEGMENTS
+
+
+HEADING_NAME_WORDS = {
+    "who", "we", "are", "our", "us", "about", "meet", "team", "the", "nous", "qui", "sommes", "notre",
+    "nos", "equipe", "équipe", "external", "relations", "contact", "contactez", "services", "join",
+    "welcome", "bienvenue", "mission", "careers", "carrieres", "carrières", "news", "nouvelles",
+}
+
+
+def is_heading_not_person(name: str, company: str) -> bool:
+    """Page headings or the company name picked up as a person."""
+    words = [w for w in re.split(r"[^a-zà-ÿ]+", (name or "").lower()) if w]
+    if not words or is_institutional_name(name):
+        return False
+    if sum(1 for w in words if w in HEADING_NAME_WORDS) >= max(1, len(words) - 1):
+        return True
+    company_words = set(re.split(r"[^a-z0-9]+", deaccent(LEGAL_SUFFIX_RE.sub(" ", company or "").lower())))
+    return all(deaccent(w) in company_words for w in words)
+
+
+_OBF_SEP_AT = r"\s*(?:\[|\(|\{)\s*(?:at|arobase|@)\s*(?:\]|\)|\})\s*"
+_OBF_SEP_DOT = r"\s*(?:\[|\(|\{)\s*(?:dot|point|\.)\s*(?:\]|\)|\})\s*"
+OBFUSCATED_EMAIL_RE = re.compile(
+    r"([A-Za-z0-9._%+\-]{2,64})" + _OBF_SEP_AT +
+    r"([A-Za-z0-9\-]{1,63}(?:(?:" + _OBF_SEP_DOT + r"|\.)[A-Za-z0-9\-]{1,63}){1,4})",
+    re.IGNORECASE,
+)
+
+
+def _jsonld_nodes(data: Any):
+    if isinstance(data, list):
+        for item in data:
+            yield from _jsonld_nodes(item)
+    elif isinstance(data, dict):
+        yield data
+        for value in data.values():
+            if isinstance(value, (list, dict)):
+                yield from _jsonld_nodes(value)
+
+
+def _jsonld_types(node: Dict[str, Any]) -> Set[str]:
+    t = node.get("@type")
+    values = t if isinstance(t, list) else [t]
+    return {str(v).lower() for v in values if v}
+
+
+def _first_str(value: Any) -> str:
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def extract_page_extras(page_html: str) -> Dict[str, List[Any]]:
+    """Obfuscated emails, tel: links and JSON-LD from one page."""
+    out: Dict[str, List[Any]] = {"emails": [], "phones": [], "people": [], "found": []}
+    if not page_html:
+        return out
+    try:
+        soup = BeautifulSoup(page_html, "html.parser")
+
+        # "jean [at] firme [dot] ca"
+        text = soup.get_text(" ", strip=True)
+        obf = []
+        for m in OBFUSCATED_EMAIL_RE.finditer(text):
+            dom = re.sub(_OBF_SEP_DOT, ".", m.group(2), flags=re.IGNORECASE)
+            obf.append(f"{m.group(1)}@{dom}")
+        obf = clean_emails(obf)
+        if obf:
+            out["emails"] += obf
+            out["found"].append("obfuscated_email")
+
+        # tel: links
+        tel_phones = []
+        for a in soup.select('a[href^="tel:"], a[href^="TEL:"]'):
+            tel_phones += extract_valid_phones(unquote(a.get("href", "")[4:]))
+        if tel_phones:
+            out["phones"] += tel_phones
+            out["found"].append("tel_links")
+
+        # JSON-LD Person / Organization
+        counts_before = len(out["emails"]) + len(out["phones"])
+        for script in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
+            try:
+                data = json.loads(script.string or script.get_text() or "")
+            except Exception:
+                continue
+            for node in _jsonld_nodes(data):
+                email = _first_str(node.get("email")).replace("mailto:", "").strip()
+                phone = _first_str(node.get("telephone"))
+                if "person" in _jsonld_types(node):
+                    name = clean_person_name(_first_str(node.get("name")))
+                    if name and is_valid_person_name(name):
+                        person_email = (clean_emails([email]) or [None])[0] if email else None
+                        person_phone = (extract_valid_phones(phone) or [None])[0] if phone else None
+                        out["people"].append({
+                            "name": name,
+                            "title": _first_str(node.get("jobTitle")) or "Executive",
+                            "email": person_email,
+                            "phone": person_phone,
+                        })
+                if email:
+                    out["emails"] += clean_emails([email])
+                if phone:
+                    out["phones"] += extract_valid_phones(phone)
+        if out["people"] or len(out["emails"]) + len(out["phones"]) > counts_before:
+            out["found"].append("json_ld")
+    except Exception as e:
+        print(f"   [EXTRAS] skipped on one page: {e}", flush=True)
+    return out
+
+
+# --- Block pages, junk addresses, wrong-company checks
+# "Access Denied" / "Request Rejected" pages carry the firewall vendor's address.
+BLOCK_PAGE_STRONG_RE = re.compile(
+    r"(errors\.edgesuite\.net|you don't have permission to access|the requested url was rejected"
+    r"|incapsula incident|sucuri website firewall|cf-browser-verification|captcha-delivery\.com"
+    r"|site-firewall@|/blocked\.html)",
+    re.IGNORECASE,
+)
+BLOCK_PAGE_TITLE_RE = re.compile(
+    r"<title>\s*(access denied|request rejected|attention required!?\s*\|\s*cloudflare|just a moment"
+    r"|403 forbidden|forbidden|blocked|site blocked|not acceptable!?|security check)\s*</title>",
+    re.IGNORECASE,
+)
+
+
+def is_block_page(html: str) -> bool:
+    if not html:
+        return False
+    head = html[:8000]
+    if BLOCK_PAGE_STRONG_RE.search(head):
+        return True
+    return bool(BLOCK_PAGE_TITLE_RE.search(head)) and len(html) < 20000
+
+
+EXTRA_BAD_EMAIL_LOCALS = (
+    "site-firewall", "firewall", "abuse", "postmaster", "hostmaster", "mailer-daemon", "noreply",
+    "no-reply", "donotreply", "do-not-reply", "dmca", "spam",
+)
+EXTRA_BAD_EMAIL_DOMAINS = (
+    "d2cmedia.ca", "d2cmedia.com", "wix.com", "squarespace.com", "weebly.com", "pixelspread.com",
+    "rci.rogers.com", "mailchimp.com", "hubspot.com", "googlegroups.com", "sentry-next.wixpress.com",
+)
+FAKE_EMAIL_TLDS = {
+    "version", "png", "jpg", "jpeg", "gif", "svg", "webp", "js", "css", "json", "php", "html", "htm",
+    "local", "localhost", "test", "example", "invalid", "min", "map", "woff", "woff2", "ttf", "ico",
+    "pdf", "zip", "mp4", "mp3", "lock", "txt", "xml",
+}
+
+
+def extras_email_ok(e: str) -> bool:
+    """Drop firewall / vendor mailboxes, file names and broken encodings."""
+    if not e.isascii():
+        return False  # cuisine@cabcontrecœur.ca: broken encoding of a real address
+    local, _, dom = e.partition("@")
+    if dom.rsplit(".", 1)[-1] in FAKE_EMAIL_TLDS:
+        return False  # v@build.version
+    if any(local == b or local.startswith(b) for b in EXTRA_BAD_EMAIL_LOCALS):
+        return False
+    if any(dom == d or dom.endswith("." + d) for d in EXTRA_BAD_EMAIL_DOMAINS):
+        return False
+    return True
+
+
+ROLE_LOCAL_WORDS = {
+    "coordo", "coordination", "coordonnateur", "coordonnatrice", "coordinator", "gerant", "gerante",
+    "gerance", "direction", "directeur", "directrice", "director", "president", "presidente", "adjoint",
+    "adjointe", "reception", "accueil", "comptabilite", "compta", "facturation", "billing", "paie",
+    "payroll", "rh", "hr", "ventes", "vente", "sales", "service", "services", "support", "admin",
+    "administration", "secretariat", "secretaire", "benevole", "benevoles", "benevolat", "cuisine",
+    "boutique", "magasin", "atelier", "production", "logistique", "achat", "achats", "commande",
+    "commandes", "soumission", "soumissions", "estimation", "info", "contact", "bonjour", "hello",
+    "marketing", "communications", "comm", "media", "presse", "emploi", "emplois", "carriere",
+    "carrieres", "jobs", "careers", "rdv", "reservation", "reservations", "reserver", "customers",
+    "customer", "clients", "clientele", "pixel", "facebook", "webmaster", "general", "bureau", "office",
+    "team", "equipe", "relations", "nations", "it", "tech", "informatique", "agentweb", "web",
+    "projets", "projects", "inquiries", "inquiry", "demandes", "pieces", "parts", "used", "location",
+}
+SURNAME_ONSETS = {
+    "bl", "br", "ch", "cl", "cr", "dr", "fl", "fr", "gl", "gn", "gr", "kh", "kl", "kr", "ph", "pl", "pr",
+    "ps", "qu", "sc", "sh", "sk", "sl", "sm", "sn", "sp", "st", "sv", "sw", "th", "tr", "ts", "vl", "vr",
+    "wh", "wr", "zh",
+}
+_VOWELS = set("aeiouy")
+
+
+def is_role_mailbox_local(local: str) -> bool:
+    """coordo@, gerante@ ... are shared mailboxes, not people."""
+    parts = [p for p in re.split(r"[._\-+]", local.lower()) if p]
+    if any(p in ROLE_LOCAL_WORDS for p in parts):
+        return True
+    return any(local.startswith(w) for w in ROLE_LOCAL_WORDS if len(w) >= 5)
+
+
+# trades and departments that show up glued to other words (ndestimating@, fleuriste@)
+MAILBOX_TRADE_WORDS = (
+    "estimat", "subcontract", "soustrait", "ethics", "ethique", "fleuris", "florist", "comptab",
+    "accounting", "payable", "receivable", "reception", "factur", "soumission", "commande", "marketing",
+    "ressources", "recrut", "carriere", "career", "purchas", "dispatch", "shipping", "expedition",
+    "livraison", "warranty", "garantie", "safety", "securite", "quality", "qualite", "restaurant",
+    "resto", "cafe", "boulang", "patisser", "pizzeria", "traiteur", "clinique", "clinic", "dentaire",
+    "dental", "pharma", "garage", "salon", "studio", "boutique", "atelier", "bistro", "epicerie",
+    "inscription", "admission", "membership", "booking", "orders", "invoice", "projet", "project",
+)
+
+
+def mailbox_is_not_a_person(local: str, domain: str) -> bool:
+    """rosecafe@rose.ca, fleuriste@..., ndestimating@... are not people."""
+    bare = re.sub(r"[^a-z]", "", local.lower())
+    if any(w in bare for w in MAILBOX_TRADE_WORDS):
+        return True
+    label = re.sub(r"[^a-z]", "", (domain or "").lower().split(".")[0])
+    if len(label) >= 4 and label in bare:
+        rest = bare.replace(label, "", 1)
+        # jdalton@dalton.ca is still a person, rosecafe@rose.ca is not
+        if rest and len(rest) > 1 and rest not in COMMON_FIRST_NAMES:
+            return True
+    if len(bare) >= 4 and len(label) >= 4 and bare in label:
+        return True  # the mailbox is just the company name
+    return False
+
+
+def word_in(word: str, text: str) -> bool:
+    """Whole-word mention: 'sports' is not in 'sportshopen', 'inter' is not in 'internet'."""
+    return re.search(r"(?<![a-z0-9])" + re.escape(word) + r"(?![a-z0-9])", text) is not None
+
+
+def plausible_surname(surname: str) -> bool:
+    """Rejects things like 'tmav' (itmav@)."""
+    s2 = surname.lower()
+    if len(s2) < 3 or not any(c in _VOWELS for c in s2):
+        return False
+    if s2[0] not in _VOWELS and s2[1] not in _VOWELS and s2[:2] not in SURNAME_ONSETS:
+        return False
+    if s2[0] in _VOWELS and s2[1] == s2[0]:
+        return False
+    return True
+
+
+SEARCH_ENGINE_NOISE_HOSTS = (
+    "twitter.com", "x.com", "mastodon", "github.com", "apps.apple.com", "play.google.com",
+    "chrome.google.com", "addons.mozilla.org",
+)
+NAME_STOPWORDS = {
+    "inc", "ltee", "ltd", "les", "des", "de", "du", "la", "le", "et", "and", "the", "of", "canada",
+    "quebec", "association", "centre", "center", "groupe", "group", "gestion", "services", "service",
+    "compagnie", "entreprises", "entreprise", "corporation", "corp", "cie", "enr", "senc", "volet",
+    "milieu", "familial", "marque", "commerce",
+}
+
+
+def name_tokens(*names: str) -> Set[str]:
+    out: Set[str] = set()
+    for n in names:
+        for w in re.split(r"[^a-z0-9]+", deaccent(n or "")):
+            if len(w) >= 3 and w not in NAME_STOPWORDS and w not in GENERIC_BUSINESS_WORDS and not w.isdigit():
+                out.add(w)
+    return out
+
+
+def maps_place_matches(company: str, trade_names: List[str], place_title: Optional[str], host: str) -> bool:
+    """Maps sometimes returns the business next door."""
+    if not place_title:
+        return True
+    tokens = name_tokens(company, *trade_names)
+    if tokens & name_tokens(place_title):
+        return True
+    # 3-letter initials match too much ("abc" is in "cabcontrecoeur")
+    host_base = host.lower().replace("www.", "").split(".")[0].replace("-", "")
+    return any(len(t) >= 4 and t in host_base for t in tokens)
+
+
+def locality_ok(text: str, city: Optional[str]) -> bool:
+    """Site mentions Quebec or the company's city."""
+    if QUEBEC_SIGNAL_RE.search(text or ""):
+        return True
+    low = deaccent(text or "")
+    for w in re.split(r"[^a-z]+", deaccent(city or "")):
+        if len(w) >= 4 and w not in ("saint", "sainte") and w in low:
+            return True
+    return False
+
+
+# --- Other names, domain guesses, registries
+PARKED_RE = re.compile(
+    r"(domain (?:is )?for sale|buy this domain|this domain may be for sale|sedoparking|hugedomains"
+    r"|afternic|dan\.com/buy|parked (?:free|domain)|domain parking|is parked|ce domaine est [àa] vendre)",
+    re.IGNORECASE,
+)
+GUESS_RARE_TLDS = (".net", ".group", ".co", ".org", ".info", ".studio", ".quebec", ".design", ".tech")
+NAME_FILLER = {"des", "les", "aux", "pour", "the", "and", "par", "inc", "ltee", "de", "du", "la", "le", "et", "of", "en"}
+# too common to stand alone as a domain (studio.com, location.ca ...)
+GUESS_SKIP_WORDS = {
+    "studio", "studios", "location", "audio", "visuel", "video", "design", "media", "digital", "tech",
+    "group", "global", "international", "express", "plus", "pro", "distribution", "distributions",
+    "production", "productions", "import", "export", "nord", "sud", "est", "ouest", "royal", "national",
+    "general", "generale", "premier", "first", "new", "nouveau", "nouvelle", "saint", "sainte", "mont",
+    "montreal", "laval", "ville", "rive", "maison", "home", "boutique", "marche", "depanneur", "pharmacie",
+}
+
+
+def domain_candidates(names: List[str], limit: int = 45) -> List[str]:
+    """Domain guesses for every known name (pcl.com, pclconstruction.ca, obox.group...)."""
+    out: List[str] = []
+    for name in names:
+        clean = deaccent(LEGAL_SUFFIX_RE.sub(" ", name or "")).strip(" .,-")
+        if not clean or re.match(r"^\d{4}[ -]?\d{4}", clean):
+            continue  # numbered company: nothing to guess from
+        compact = re.sub(r"\s+", "", clean).strip(".-")
+        given = re.fullmatch(r"([a-z0-9][a-z0-9-]{1,40})\.([a-z]{2,12})", compact)
+        short: List[str] = []
+        if given:  # the name itself is a web address (OBOX.STUDIO)
+            out.append(compact)
+            short.append(given.group(1))
+        toks = [t for t in re.split(r"[^a-z0-9]+", clean) if t and t not in NAME_FILLER and not t.isdigit()]
+        distinct = [t for t in toks if t not in GENERIC_BUSINESS_WORDS and t not in NAME_STOPWORDS
+                    and t not in GUESS_SKIP_WORDS and len(t) >= 3]
+        generic = [t for t in toks if t in GENERIC_BUSINESS_WORDS]
+        bases: List[str] = []
+        if toks:
+            bases += ["".join(toks), "-".join(toks)]
+        if distinct:
+            bases += ["".join(distinct), "-".join(distinct)]
+            short += distinct[:2]
+            for g in generic[:2]:
+                bases += [distinct[0] + g, g + distinct[0], f"{distinct[0]}-{g}"]
+        if len(toks) >= 3:
+            bases.append("".join(t[0] for t in toks))
+        bases += short
+        for b in dict.fromkeys(bases):
+            if 3 <= len(b) <= 30 and b not in GENERIC_BUSINESS_WORDS:
+                out += [b + ".ca", b + ".com", b + ".qc.ca"]
+        for b in dict.fromkeys(short):
+            if 3 <= len(b) <= 20:
+                out += [b + t for t in GUESS_RARE_TLDS]
+    return list(dict.fromkeys(out))[:limit]
+
+
+PERSON_TITLE_RE = re.compile(r"^(?:dr|dre|docteur|docteure|me|ma[iî]tre)\.?\s+", re.IGNORECASE)
+
+
+def person_from_company(name: str) -> Optional[str]:
+    """'DR JEAN EL-FATA INC.' -> 'Jean El-Fata' (usually works under a clinic name)."""
+    clean = LEGAL_SUFFIX_RE.sub(" ", name or "").strip(" .,-")
+    had_title = bool(PERSON_TITLE_RE.match(clean))
+    clean = PERSON_TITLE_RE.sub("", clean).strip(" .,-")
+    words = clean.split()
+    if not 2 <= len(words) <= 4:
+        return None
+    low = [deaccent(w) for w in words]
+    if any(not re.fullmatch(r"[a-z'\-]+", w) for w in low):
+        return None
+    if any(w in GENERIC_BUSINESS_WORDS or w in NAME_STOPWORDS for w in low):
+        return None
+    if not had_title and low[0] not in COMMON_FIRST_NAMES:
+        return None
+    return " ".join(w.title() if w.isupper() else w for w in words)
+
+
+def person_for_mailbox(people: List[Dict[str, Any]], email: str) -> Optional[Dict[str, Any]]:
+    """jdalton@ belongs to the Jacques Dalton found on the site."""
+    local = deaccent(email.split("@", 1)[0])
+    for p in people:
+        if p.get("email"):
+            continue
+        parts = [w for w in re.split(r"[^a-z]+", deaccent(p.get("name") or "")) if w]
+        if len(parts) < 2 or len(parts[0]) < 2:
+            continue
+        first, last = parts[0], parts[-1]
+        if local in (f"{first[0]}{last}", f"{first}.{last}", f"{first}{last}", f"{first}_{last}",
+                     f"{first}-{last}", f"{first[0]}.{last}", f"{first}.{last[0]}", f"{first}{last[0]}"):
+            return p
+    return None
+
+
+def person_mentioned(text: str, person: str) -> bool:
+    low = deaccent(text or "")
+    parts = [p for p in re.split(r"[^a-z]+", deaccent(person)) if len(p) >= 3]
+    return bool(parts) and all(p in low for p in parts)
+
+
+async def opencorporates_lookup(neq: Optional[str]) -> Dict[str, Any]:
+    """OpenCorporates page for the NEQ: other names, address, status."""
+    neq = re.sub(r"\D", "", neq or "")
+    if len(neq) != 10:
+        return {}
+    url = f"https://opencorporates.com/companies/ca_qc/{neq}"
+    r = await fetch_text(url, allow_browser=False)
+    html = r.get("html") or ""
+    if not html or is_block_page(html):
+        return {}
+    soup = BeautifulSoup(html, "html.parser")
+    fields: Dict[str, Any] = {}
+    for dt in soup.select("dl.attributes dt"):
+        dd = dt.find_next_sibling("dd")
+        if dd is not None:
+            fields[dt.get_text(" ", strip=True).lower()] = dd
+    names: List[str] = []
+    for key in ("alternative names", "previous names"):
+        dd = fields.get(key)
+        if dd is None:
+            continue
+        items = [li.get_text(" ", strip=True) for li in dd.select("li")] or [dd.get_text(" | ", strip=True)]
+        for item in items:
+            found = re.findall(r"([^()|]+?)\s*\([^)]*\)", item) or item.split("|")
+            for nm in found:
+                nm = nm.strip(" ,;|")
+                if len(nm) >= 3 and not re.match(r"^\d{4}[ -]?\d{4}|^\d{6,}", nm) and nm not in names:
+                    names.append(nm)
+    address = fields["registered address"].get_text(" ", strip=True) if "registered address" in fields else None
+    status = fields["status"].get_text(" ", strip=True) if "status" in fields else None
+    return {"url": url, "html": html, "names": names[:8], "address": address, "status": status}
+
+
+async def sitemap_priority_urls(base: str, domain: str, wanted) -> List[str]:
+    """Contact / team / about pages from sitemap.xml."""
+    root = base.rstrip("/")
+    queue = [root + "/sitemap.xml", root + "/sitemap_index.xml", root + "/wp-sitemap.xml"]
+    robots = await fetch_text(root + "/robots.txt", allow_browser=False)
+    for sm_url in re.findall(r"(?im)^\s*sitemap:\s*(\S+)", robots.get("html") or ""):
+        if sm_url not in queue:
+            queue.insert(0, sm_url)
+    seen: Set[str] = set()
+    found: List[str] = []
+    while queue and len(seen) < 6:
+        sm = queue.pop(0)
+        if sm in seen:
+            continue
+        seen.add(sm)
+        r = await fetch_text(sm, allow_browser=False)
+        xml = r.get("html") or ""
+        if "<loc>" not in xml:
+            continue
+        for loc in re.findall(r"<loc>\s*(?:<!\[CDATA\[)?\s*([^<\s\]]+)", xml)[:3000]:
+            loc = loc.replace("&amp;", "&")
+            if urlparse(loc).netloc.lower().replace("www.", "") != domain:
+                continue
+            if loc.lower().endswith(".xml"):
+                if len(queue) < 6 and any(k in loc.lower() for k in ("page", "post", "sitemap")):
+                    queue.append(loc)
+            elif wanted(loc) and loc not in found:
+                found.append(loc)
+    strong = ("contact", "joindre", "equipe", "team", "direction", "propos", "about", "staff", "conseil")
+    found.sort(key=lambda u: 0 if any(k in u.lower() for k in strong) else 1)
+    return found[:12]
 
 
 # ---------------------------------------------------------------- /osint Endpoint
@@ -1632,6 +2288,8 @@ class OsintIn(BaseModel):
     max_pages: int = 15
     activity: Optional[str] = None
     trade_names: List[str] = []
+    generate_patterns: Optional[bool] = None  # web app sends False: never guess first.last@ emails
+    sources: Dict[str, bool] = {}  # facebook / instagram / linkedin / registry / directories / domain_guess / deep_crawl
 
 
 @app.post("/osint")
@@ -1639,9 +2297,9 @@ async def osint(body: OsintIn, x_worker_secret: Optional[str] = Header(None)):
     verify_auth(x_worker_secret)
     cname = body.company or body.company_name or "Unknown Company"
     print(f"\n{'='*70}", flush=True)
-    print(f"🚀 [OSINT] Starting full reconnaissance for: '{cname}'", flush=True)
+    print(f"[OSINT] Starting full reconnaissance for: '{cname}'", flush=True)
     if body.neq:
-        print(f"   📋 NEQ: {body.neq} | City: {body.city or 'N/A'} | Province: {body.province or 'Quebec'}", flush=True)
+        print(f"   NEQ: {body.neq} | City: {body.city or 'N/A'} | Province: {body.province or 'Quebec'}", flush=True)
     t0 = time.time()
 
     state_box: Dict[str, Any] = {
@@ -1658,45 +2316,59 @@ async def osint(body: OsintIn, x_worker_secret: Optional[str] = Header(None)):
         "cross_check": {},
     }
 
-    # Ensure browser is available before starting
+    # start Chromium if needed
     try:
         if not app.state.browser or not app.state.browser.is_connected():
-            print(f"   🔧 Initializing browser...", flush=True)
+            print(f"   Initializing browser...", flush=True)
             await ensure_browser(app)
     except Exception as e:
         state_box["log"].append(f"Browser initialization warning: {e}")
-        print(f"   ⚠️ Browser init: {e}", flush=True)
+        print(f"   Browser init: {e}", flush=True)
+
+    search_stats: Dict[str, Dict[str, int]] = {}
+    _search_stats.set(search_stats)
+
+    def add_search_summary(result: Dict[str, Any]) -> None:
+        line = search_summary(search_stats) if WORKER_EXTRAS else None
+        if line and isinstance(result, dict):
+            result["search_summary"] = line
+            for key in ("log", "trail"):
+                if isinstance(result.get(key), list) and line not in result[key]:
+                    result[key].append(line)
+            print(f"   [SEARCH] {line}", flush=True)
 
     try:
         res = await asyncio.wait_for(_osint_impl(body, state_box), timeout=OSINT_TIMEOUT)
+        add_search_summary(res)
         dur = round(time.time() - t0, 1)
         dom = res.get("domain") or "None"
         num_emails = len(res.get("emails", []))
         num_people = len(res.get("people", []))
         num_phones = len(res.get("phones", []))
-        print(f"✨ [OSINT] Completed for '{cname}' in {dur}s:", flush=True)
-        print(f"   🌐 Domain: {dom}", flush=True)
-        print(f"   👥 Executives: {num_people} found", flush=True)
+        print(f"[OSINT] Completed for '{cname}' in {dur}s:", flush=True)
+        print(f"   Domain: {dom}", flush=True)
+        print(f"   Executives: {num_people} found", flush=True)
         for p in res.get("people", [])[:4]:
             print(f"      * {p.get('name')} ({p.get('title')}) -> {p.get('email') or 'no email'}", flush=True)
-        print(f"   📧 Emails: {num_emails} found -> {', '.join(res.get('emails', [])[:3])}", flush=True)
-        print(f"   📞 Phones: {num_phones} found -> {', '.join(res.get('phones', [])[:2])}", flush=True)
+        print(f"   Emails: {num_emails} found -> {', '.join(res.get('emails', [])[:3])}", flush=True)
+        print(f"   Phones: {num_phones} found -> {', '.join(res.get('phones', [])[:2])}", flush=True)
         print(f"{'='*70}\n", flush=True)
         return res
     except asyncio.TimeoutError:
         app.state.stats["failed"] = app.state.stats.get("failed", 0) + 1
         found = bool(state_box["emails"] or state_box["phones"] or state_box["people"] or state_box["domain"])
-        print(f"⏱️ [OSINT] Timeout after {OSINT_TIMEOUT}s for: '{cname}' -> returning partial discoveries (found={found})\n{'='*70}\n", flush=True)
+        print(f"⏱[OSINT] Timeout after {OSINT_TIMEOUT}s for: '{cname}' -> returning partial discoveries (found={found})\n{'='*70}\n", flush=True)
         state_box["ok"] = found
         state_box["partial"] = True
         state_box["error"] = f"company deadline exceeded ({OSINT_TIMEOUT}s)"
         state_box["log"].append("company deadline reached; partial results preserved")
         state_box["trail"] = state_box["log"][-30:]
+        add_search_summary(state_box)
         state_box["elapsed_s"] = round(time.time() - t0, 1)
         return state_box
     except Exception as e:
         app.state.stats["failed"] = app.state.stats.get("failed", 0) + 1
-        print(f"❌ [OSINT] Internal error for '{cname}': {e}\n{'='*70}\n", flush=True)
+        print(f"[OSINT] Internal error for '{cname}': {e}\n{'='*70}\n", flush=True)
         import traceback
         traceback.print_exc()
         found = bool(state_box["emails"] or state_box["phones"] or state_box["people"] or state_box["domain"])
@@ -1704,6 +2376,7 @@ async def osint(body: OsintIn, x_worker_secret: Optional[str] = Header(None)):
         state_box["error"] = str(e)
         state_box["log"].append(f"worker internal error: {e}")
         state_box["trail"] = state_box["log"][-30:]
+        add_search_summary(state_box)
         state_box["elapsed_s"] = round(time.time() - t0, 1)
         return state_box
 
@@ -1726,6 +2399,19 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     input_trade_names = [t.strip() for t in (body.trade_names or []) if t.strip()]
     browser_budget = MAX_OSINT_BROWSER_FALLBACKS
     raw_execution_sources: List[Dict[str, Any]] = []
+    domain_source = "input" if domain else ""
+    sources = {k: bool(v) for k, v in (body.sources or {}).items()}
+
+    def src_on(name: str) -> bool:
+        return not WORKER_EXTRAS or sources.get(name, True)
+
+    _company_page_check = globals()["trusted_company_page"]
+
+    def trusted_company_page(text, url, company, neq, dom=None):
+        if _company_page_check(text, url, company, neq, dom):
+            return True
+        return WORKER_EXTRAS and any(
+            _company_page_check(text, url, n, neq, dom) for n in input_trade_names[:8] if n)
 
     def sync_state():
         if state_box is not None:
@@ -1742,10 +2428,16 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     async def osint_fetch(url: str, wait_ms: int = 900) -> Dict[str, str]:
         nonlocal browser_budget
         direct = await fetch_text(url, wait_ms=wait_ms, allow_browser=False)
+        if WORKER_EXTRAS and is_block_page(direct.get("html", "")):
+            direct = {**direct, "html": "", "ok": False, "blocked": True}
         if direct["html"] or browser_budget <= 0:
             return direct
         browser_budget -= 1
-        return await fetch_text(url, wait_ms=wait_ms, allow_browser=True)
+        rendered = await fetch_text(url, wait_ms=wait_ms, allow_browser=True)
+        if WORKER_EXTRAS and is_block_page(rendered.get("html", "")):
+            log.append(f"Blocked by the site's firewall (page ignored): {url}")
+            return {**rendered, "html": "", "ok": False, "blocked": True}
+        return rendered
 
     def add_raw_source(url: str, html: str, extraction_points: List[str], selector: str = ""):
         source_info = {
@@ -1762,11 +2454,11 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     city_str = body.city or ""
     q_base = f'"{search_name}" {city_str} {body.province or ""} {body.country or ""}'.strip()
 
-    # 1a. Google Maps Reconnaissance Pass (Place, Verified Address, Business Phone, Official Website)
+    # Google Maps: address, phone, website
     maps_query = f"{search_name} {city_str} {body.province or 'Quebec'}".strip()
     maps_result: Optional[Dict[str, Any]] = None
     try:
-        print(f"   🗺️ [MAPS] Reconnaissance: '{maps_query}'...", flush=True)
+        print(f"   [MAPS] Reconnaissance: '{maps_query}'...", flush=True)
         maps_result = await _search_google_maps_impl(maps_query)
         if maps_result:
             maps_addr = maps_result.get("address")
@@ -1776,7 +2468,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             if maps_addr and not address:
                 address = maps_addr
                 log.append(f"Google Maps: Verified civic address -> {address}")
-                print(f"      📍 Civic address: {address}", flush=True)
+                print(f"      Civic address: {address}", flush=True)
 
             if maps_phone:
                 vp = extract_valid_phones(maps_phone)
@@ -1784,14 +2476,20 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 if parsed_phone and parsed_phone not in phones:
                     phones.insert(0, parsed_phone)
                     log.append(f"Google Maps: Verified local phone -> {parsed_phone}")
-                    print(f"      📞 Business phone: {parsed_phone}", flush=True)
+                    print(f"      Business phone: {parsed_phone}", flush=True)
 
             if maps_web and not domain:
                 maps_host = urlparse(maps_web).netloc.lower().replace("www.", "")
+                if (maps_host and WORKER_EXTRAS
+                        and not maps_place_matches(company_name, input_trade_names, maps_result.get("title"), maps_host)):
+                    log.append(f"Google Maps place '{maps_result.get('title')}' is not this company: "
+                               f"its website {maps_host} was not used")
+                    maps_host = ""
                 if maps_host and not is_directory_host(maps_host) and not any(b in maps_host for b in BAD_HOSTS):
                     domain = maps_host
+                    domain_source = "maps"
                     log.append(f"Google Maps: Discovered official domain -> {domain}")
-                    print(f"      🌐 Discovered domain from Google Maps: {domain}", flush=True)
+                    print(f"      Discovered domain from Google Maps: {domain}", flush=True)
 
             if maps_result.get("html"):
                 add_raw_source(
@@ -1806,8 +2504,86 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         log.append(f"Google Maps recon pass: {e}")
         sync_state()
 
-    # 1b. Fast DNS Domain Guessing (Resolves in 5ms, zero search engines)
-    if not domain and clean_name:
+    person_name: Optional[str] = None
+    if WORKER_EXTRAS:
+        if src_on("registry") and body.neq:
+            try:
+                oc = await opencorporates_lookup(body.neq)
+            except Exception as e:
+                oc = {}
+                log.append(f"OpenCorporates lookup failed: {e}")
+            known = {n.lower() for n in [clean_name, company_name, *input_trade_names]}
+            other_names = [n for n in oc.get("names", []) if n.lower() not in known]
+            if other_names:
+                input_trade_names.extend(other_names)
+                log.append(f"OpenCorporates (NEQ {body.neq}): also known as {'; '.join(other_names)}")
+            if oc.get("address") and not address:
+                address = oc["address"]
+            if oc.get("html"):
+                add_raw_source(oc["url"], oc["html"], ["registry_record", "trade_names", "previous_names"],
+                               "opencorporates")
+        person_name = person_from_company(company_name)
+        if person_name:
+            log.append(f"Company is named after a person ({person_name}): also looking for the clinic/office where this person works")
+
+    # domain guesses
+    if WORKER_EXTRAS and not domain and clean_name and src_on("domain_guess"):
+        candidates = domain_candidates([clean_name, *input_trade_names])
+        resolved = await asyncio.gather(*(asyncio.to_thread(dns_resolves, c) for c in candidates))
+        live = [c for c, ok in zip(candidates, resolved) if ok and not is_directory_host(c)]
+        if live:
+            log.append(f"Guessed domains that exist: {', '.join(live[:8])}")
+        name_words = name_tokens(clean_name, *input_trade_names)
+        for g_dom in live[:8]:
+            cand = await fetch_text(f"https://{g_dom}", allow_browser=False)
+            if not cand.get("html"):
+                cand = await fetch_text(f"http://{g_dom}", allow_browser=False)
+            if not cand.get("html"):
+                cand = await osint_fetch(f"https://{g_dom}", wait_ms=1200)  # sites built only in JavaScript
+            g_html = cand.get("html") or ""
+            if not g_html or is_block_page(g_html) or PARKED_RE.search(g_html[:20000]):
+                continue
+            g_txt = clean_html_to_markdown(g_html)
+            g_low = deaccent(g_txt)
+            host_words = [w for w in name_words if w in g_dom.split(".")[0] and w not in GUESS_SKIP_WORDS]
+            if not any(word_in(w, g_low) for w in (host_words or name_words)):
+                continue
+            g_label = g_dom.split(".")[0].replace("-", "")
+            # rose.ca for "Rose Cafe", erabliere.ca for "Erabliere Dupont": one common word is not enough,
+            # the page has to name the company with another of its words too
+            in_label = {w for w in name_words if w in g_label}
+            others = name_words - in_label
+            if len(in_label) == 1 and others and not any(word_in(w, g_low) for w in others):
+                log.append(f"Guessed domain {g_dom} skipped: only the word '{next(iter(in_label))}' matches, "
+                           f"nothing else of the name on the page")
+                continue
+            landed_chk = urlparse(cand.get("url") or "").netloc.lower().replace("www.", "")
+            if landed_chk and landed_chk != g_dom and not landed_chk.endswith("." + g_dom):
+                landed_label = landed_chk.split(".")[0].replace("-", "")
+                if landed_label != g_label and not any(w in landed_label for w in name_words if len(w) >= 4):
+                    log.append(f"Guessed domain {g_dom} skipped: it sends you to {landed_chk}, another business")
+                    continue
+            strong_name = g_label in name_words or any(
+                g_label == "".join(w for w in re.split(r"[^a-z0-9]+", deaccent(LEGAL_SUFFIX_RE.sub(" ", n)))
+                                   if w and w not in NAME_FILLER)
+                for n in [clean_name, *input_trade_names])
+            looks_foreign = bool(FOREIGN_LOCATION_RE.search(g_txt) and not CANADA_RE.search(g_txt))                 or foreign_site_reason(g_dom, g_txt) is not None
+            if not locality_ok(g_txt, city_str):
+                # exact name + same activity is enough (obox.group)
+                if not (strong_name and not looks_foreign and input_activity
+                        and activity_matches(g_txt, input_activity)):
+                    log.append(f"Guessed domain {g_dom} skipped: nothing in Quebec or {city_str or 'the city'}")
+                    continue
+            landed = urlparse(cand.get("url") or "").netloc.lower().replace("www.", "")
+            domain = landed if landed and not is_directory_host(landed) else g_dom
+            domain_source = "dns"
+            log.append(f"Domain found by guessing: {domain}")
+            add_raw_source(f"https://{g_dom}", g_html, ["domain_guess", "company_mention"], "guessed domain")
+            sync_state()
+            break
+
+    # old domain guessing (WORKER_EXTRAS=0)
+    if not domain and clean_name and not WORKER_EXTRAS:
         guessed = guess_domains(clean_name)
         for g_dom in guessed:
             if dns_resolves(g_dom) and not is_directory_host(g_dom) and name_matches_host(company_name, input_trade_names, g_dom):
@@ -1816,17 +2592,21 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                     c_txt = clean_html_to_markdown(cand["html"])
                     distinctive_words = [w for w in clean_name.lower().split() if len(w) >= 4 and w not in GENERIC_BUSINESS_WORDS]
                     matches = any(w in c_txt.lower() for w in distinctive_words) if distinctive_words else (clean_name.lower() in c_txt.lower())
+                    if matches and WORKER_EXTRAS and not locality_ok(c_txt, city_str):
+                        log.append(f"DNS guess {g_dom} skipped: the site shows nothing in Quebec or {city_str or 'the city'}")
+                        matches = False
                     if matches:
                         domain = g_dom
+                        domain_source = "dns"
                         log.append(f"DNS Domain Guessing: Discovered verified domain -> {domain}")
-                        print(f"      🌐 Discovered domain via DNS: {domain}", flush=True)
+                        print(f"      Discovered domain via DNS: {domain}", flush=True)
                         sync_state()
                         break
 
-    # 1. Official Domain Discovery (with directory-trap protection)
+    # search for the website
     if not domain:
         log.append(f"Searching official domain for '{search_name}'")
-        print(f"   🔍 [SEARCH] Searching official domain for '{search_name}'...", flush=True)
+        print(f"   [SEARCH] Searching official domain for '{search_name}'...", flush=True)
         search_queries = [
             f"{search_name} {city_str} Quebec site officiel",
             f'"{search_name}" {city_str} contact courriel',
@@ -1834,18 +2614,30 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         ]
         if input_trade_names and input_trade_names[0] != clean_name:
             search_queries.insert(0, f"{input_trade_names[0]} {city_str} Quebec site officiel")
+        if WORKER_EXTRAS:
+            for alt in input_trade_names[1:4]:
+                search_queries.append(f"{alt} {city_str} Quebec")
+            if person_name:
+                job = (input_activity or "").split(",")[0].strip().lower()
+                search_queries.insert(0, f'"{person_name}" {job} {city_str}'.strip())
 
         urls = []
-        for sq in search_queries:
-            urls = await search(
+        for sq_i, sq in enumerate(search_queries):
+            found_now = await search(
                 sq,
                 lambda h: not any(s in h for s in (*BAD_HOSTS, "facebook.com", "linkedin.com", "yellowpages.ca")),
                 allow_browser=True,
             )
-            if urls:
+            if not WORKER_EXTRAS:
+                urls = found_now
+                if urls:
+                    break
+                continue
+            urls += [u for u in found_now if u not in urls]
+            if len(urls) >= 6 or sq_i >= 3:
                 break
 
-        for u in urls[:6]:
+        for u in urls[: 8 if WORKER_EXTRAS else 6]:
             host = urlparse(u).netloc.lower().replace("www.", "")
             candidate_page = await osint_fetch(u, wait_ms=500)
             candidate_html = unmask_cloudflare_emails(candidate_page["html"])
@@ -1855,7 +2647,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 log.append(f"Domain candidate {host} skipped: does not match economic activity '{input_activity}'")
                 continue
 
-            # Directory Trap: Extract outbound links
+            # directory page: follow its link to the company site
             if is_directory_host(host):
                 if not mentions_company(candidate_text, company_tokens(company_name), body.neq, None):
                     log.append(f"Directory candidate {host} skipped: page does not mention company '{company_name}'")
@@ -1880,7 +2672,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                         continue
                     domain = ob_host
                     log.append(f"Domain extracted from directory outbound link: {domain}")
-                    print(f"      🌐 Domain from directory outbound: {domain}", flush=True)
+                    print(f"      Domain from directory outbound: {domain}", flush=True)
                     add_raw_source(ob_url, ob_page["html"],
                         ["domain_verification", "directory_outbound"],
                         "directory extracted domain")
@@ -1888,7 +2680,17 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                     break
                 continue
 
-            # Canadian domain validation
+            # the owner is listed here (clinic, office under another name)
+            if (WORKER_EXTRAS and person_name and host and "." in host and not is_directory_host(host)
+                    and person_mentioned(candidate_text, person_name) and locality_ok(candidate_text, city_str)):
+                domain = host
+                domain_source = "person"
+                log.append(f"{person_name} is listed on {host}: using it as the company's website")
+                add_raw_source(u, candidate_html, ["domain_verification", "person_mention"], "person's workplace")
+                sync_state()
+                break
+
+            # company site?
             if host and "." in host and trusted_company_page(candidate_text, u, company_name, body.neq, None):
                 if FOREIGN_LOCATION_RE.search(candidate_text) and not CANADA_RE.search(candidate_text):
                     log.append(f"Rejected foreign lookalike domain: {host}")
@@ -1896,9 +2698,13 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 if not name_matches_host(company_name, input_trade_names, host):
                     log.append(f"Rejected unrelated domain: {host}")
                     continue
+                if WORKER_EXTRAS and not locality_ok(candidate_text, city_str):
+                    log.append(f"Rejected {host}: same name but nothing in Quebec or {city_str or 'the city'} (another company?)")
+                    continue
                 domain = host
+                domain_source = "search"
                 log.append(f"Validated Canadian domain: {domain}")
-                print(f"      🌐 Validated domain: {domain}", flush=True)
+                print(f"      Validated domain: {domain}", flush=True)
                 add_raw_source(
                     u, candidate_html,
                     ["domain_verification", "company_mention"],
@@ -1907,15 +2713,17 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 sync_state()
                 break
 
-    # 1b. Canadian Business Registry Lookup (Numbered entities & SMBs)
+    # registry copies (quebecentreprises, can1business...)
     is_numbered = bool(re.search(r"\b\d{4}[ -]?\d{4}\b|\b\d{6,8}\b", clean_name))
-    if not domain or is_numbered:
+    if (not domain or is_numbered or (WORKER_EXTRAS and body.neq)) and src_on("registry"):
         if is_numbered:
             log.append(f"Numbered corporation detected: querying Canadian business registry records for '{clean_name}'")
         reg_queries = [
             f"{clean_name} Quebec registre entreprises",
             f"{clean_name} can1business",
         ]
+        if WORKER_EXTRAS and body.neq:
+            reg_queries.insert(0, f'"{body.neq}"')
         for rq in reg_queries:
             r_urls = await search(
                 rq,
@@ -1938,7 +2746,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                     log.append(f"Registry match: {urlparse(ru).netloc}")
                     break
 
-    # 1c. Address-based fallback search (if domain not found and address provided)
+    # still no site: search by address
     if not domain and (body.address or address):
         search_addr = body.address or address
         log.append(f"Searching by address: '{search_addr}'")
@@ -1955,7 +2763,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             host = urlparse(au).netloc.lower().replace("www.", "")
             if not host or "." not in host or any(b in host for b in BAD_HOSTS) or is_directory_host(host):
                 continue
-            # CRITICAL: Address hits must verify against the company before ingesting contacts
+            # the page must be about this company
             if not trusted_company_page(cand_text, au, company_name, body.neq, None):
                 log.append(f"Address search candidate {host} skipped: page does not mention company '{company_name}'")
                 continue
@@ -1971,7 +2779,45 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 log.append(f"Domain discovered via address search: {domain}")
                 break
 
-    # 1d. Final foreign-lookalike guard
+    if WORKER_EXTRAS and src_on("directories"):
+        try:
+            dir_hits = await search(
+                f"{search_name} {city_str} pages jaunes 411",
+                lambda h: is_directory_host(urlparse(h).netloc.lower().replace("www.", "")),
+                allow_browser=True,
+            )
+        except Exception as e:
+            dir_hits = []
+            log.append(f"Directory search failed: {e}")
+        opened = 0
+        for du in dir_hits[:6]:
+            if opened >= 3:
+                break
+            dhost = urlparse(du).netloc.lower().replace("www.", "")
+            if not src_on("registry") and any(x in dhost for x in ("b2bhint", "opencorporates", "opengovca", "can1business")):
+                continue
+            opened += 1
+            dpage = await osint_fetch(du, wait_ms=700)
+            dhtml = unmask_cloudflare_emails(dpage.get("html", ""))
+            dtext = clean_html_to_markdown(dhtml)
+            if not dtext or not trusted_company_page(dtext, du, company_name, body.neq, None):
+                continue
+            # listings show other businesses too: first phone only
+            dphones = extract_valid_phones(dtext)[:1]
+            phones += dphones
+            add_raw_source(du, dhtml, ["directory_listing", "phone", "website_link"], f"directory:{dhost}")
+            log.append(f"Directory listing: {du}" + (f" (phone {dphones[0]})" if dphones else ""))
+            if not domain:
+                for ob_url in extract_outbound_company_links(dhtml, company_name, input_trade_names):
+                    ob_host = urlparse(ob_url).netloc.lower().replace("www.", "")
+                    if ob_host and not is_directory_host(ob_host) and not any(b in ob_host for b in BAD_HOSTS):
+                        domain = ob_host
+                        domain_source = "directory"
+                        log.append(f"Website taken from the directory listing: {domain}")
+                        break
+        sync_state()
+
+    # foreign look-alike?
     if domain and not is_directory_host(domain):
         try:
             verify_page = await osint_fetch(f"https://{domain}", wait_ms=600)
@@ -1979,10 +2825,16 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             if FOREIGN_LOCATION_RE.search(verify_text) and not CANADA_RE.search(verify_text):
                 log.append(f"Domain {domain} rejected at final foreign-check")
                 domain = None
+            elif WORKER_EXTRAS and domain_source != "maps":
+                foreign_why = foreign_site_reason(domain, verify_text)
+                if foreign_why:
+                    log.append(f"Domain {domain} rejected: {foreign_why}")
+                    print(f"      [CANADA] Rejected {domain}: {foreign_why}", flush=True)
+                    domain = None
         except Exception:
             pass
 
-    # 2. SpiderFoot & theHarvester Recon Pass
+    # DNS + certificate logs
     if domain:
         sf_info = await spiderfoot_recon_domain(domain)
         if sf_info["mail_provider"] != "Unknown":
@@ -2000,10 +2852,13 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         if subdomains:
             log.append(f"theHarvester: Mapped subdomains -> {', '.join(subdomains[:4])}")
 
-    # 3. Crawl Target Site Sub-Pages (Render & Clean Markdown)
+    tier1_pages: List[str] = []
+    home_html = ""
+
+    # crawl the site
     if domain:
         base = f"https://{domain}"
-        print(f"   🕸️ [CRAWL] Crawling https://{domain} and leadership sub-pages...", flush=True)
+        print(f"   [CRAWL] Crawling https://{domain} and leadership sub-pages...", flush=True)
 
         PRIORITY_PATH_HINTS = (
             "contact", "joindre", "coordonnees", "coordonnées", "a-propos", "apropos", "propos",
@@ -2020,6 +2875,20 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             return any(k in text_and_url.lower() for k in PRIORITY_PATH_HINTS)
 
         home = await osint_fetch(base)
+        if WORKER_EXTRAS and not home.get("html"):
+            for alt in (f"https://www.{domain}", f"http://{domain}", f"http://www.{domain}"):
+                alt_r = await fetch_text(alt, wait_ms=900, allow_browser=False)
+                if alt_r.get("html") and not is_block_page(alt_r["html"]):
+                    home, base = alt_r, alt
+                    log.append(f"Homepage loaded from {alt} (https://{domain} did not answer)")
+                    break
+            if not home.get("html") and not home.get("blocked"):
+                br_r = await fetch_text(base, wait_ms=1500, allow_browser=True)
+                if br_r.get("html") and not is_block_page(br_r["html"]):
+                    home = br_r
+                    log.append(f"Homepage loaded with the browser: {base}")
+            if not home.get("html"):
+                log.append(f"Homepage of {domain} could not be read (blocked or down)")
         home_html = unmask_cloudflare_emails(home.get("html", ""))
         add_raw_source(
             base, home_html,
@@ -2039,6 +2908,8 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             parsed = urlparse(full_url)
             if any(parsed.path.lower().endswith(ext) for ext in STATIC_ASSET_EXTENSIONS):
                 continue
+            if WORKER_EXTRAS and is_foreign_locale_path(full_url):
+                continue
             if parsed.netloc.lower().replace("www.", "") == domain:
                 combo = (a.get_text() or "").lower() + " " + raw_href.lower()
                 if is_priority_link(combo):
@@ -2048,11 +2919,42 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                     if full_url not in tier2_pages:
                         tier2_pages.append(full_url)
 
-        # Real internal link queue (priority / about / team / contact pages first, then other internal pages)
+        # no contact/team link on the homepage: try /contact, /nous-joindre ...
+        prefetched: Dict[str, str] = {}
+        if WORKER_EXTRAS and not tier1_pages and src_on("deep_crawl"):
+            probe_urls = [base + path for path in COMMON_CONTACT_PATHS]
+            probes = await asyncio.gather(
+                *(fetch_text(u, allow_browser=False) for u in probe_urls), return_exceptions=True
+            )
+            for u, r in zip(probe_urls, probes):
+                if not isinstance(r, dict) or not r.get("ok") or not r.get("html"):
+                    continue
+                final = urlparse(r.get("url") or u)
+                if final.netloc.lower().replace("www.", "") != domain or final.path.strip("/") == "":
+                    continue  # redirected to the homepage or off-site
+                final_url = r.get("url") or u
+                if final_url not in tier1_pages:
+                    tier1_pages.append(final_url)
+                    prefetched[final_url] = r["html"]
+            if prefetched:
+                log.append(f"Contact pages found by direct address: {', '.join(prefetched)}")
+
+        if WORKER_EXTRAS and src_on("deep_crawl"):
+            try:
+                from_sitemap = [u for u in await sitemap_priority_urls(base, domain, is_priority_link)
+                                if u not in tier1_pages]
+            except Exception:
+                from_sitemap = []
+            if from_sitemap:
+                tier1_pages = from_sitemap[:10] + tier1_pages
+                log.append(f"sitemap.xml: {len(from_sitemap)} contact/team/about pages added")
+
+        # contact / team pages first
         crawl_queue: List[str] = [base] + tier1_pages + tier2_pages
         seen = set()
+        page_cap = body.max_pages if src_on("deep_crawl") else min(body.max_pages, 5)
 
-        while crawl_queue and len(seen) < body.max_pages:
+        while crawl_queue and len(seen) < page_cap:
             p = crawl_queue.pop(0)
             if p in seen:
                 continue
@@ -2060,6 +2962,8 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
 
             if p == base and home_html:
                 page_html = home_html
+            elif p in prefetched:
+                page_html = prefetched[p]
             else:
                 r = await osint_fetch(p)
                 if not r.get("ok", True) or (r.get("status", 200) >= 400):
@@ -2067,6 +2971,9 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 page_html = unmask_cloudflare_emails(r.get("html", ""))
 
             if not page_html or len(page_html) < 200:
+                continue
+            if WORKER_EXTRAS and is_block_page(page_html):
+                log.append(f"Skipped firewall/blocked page: {p}")
                 continue
 
             markdown_content = clean_html_to_markdown(page_html)
@@ -2102,6 +3009,16 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             emails += emails_found
             phones += phones_found
 
+            if WORKER_EXTRAS:
+                extras = extract_page_extras(page_html)
+                if extras["found"]:
+                    extraction_summary += extras["found"]
+                    emails += extras["emails"]
+                    phones += extras["phones"]
+                    for xp in extras["people"]:
+                        if not any(x["name"].lower() == xp["name"].lower() for x in people):
+                            people.append(xp)
+
             page_soup = BeautifulSoup(page_html, "html.parser")
             for a in page_soup.select("a[href]"):
                 h = a.get("href", "")
@@ -2117,13 +3034,16 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 if m:
                     address = m.group(0)
 
-            # Recursive priority link discovery
+            # queue links found on this page
             for a in page_soup.select("a[href]"):
                 sub_href = a.get("href", "").strip()
                 if not sub_href or sub_href.startswith(("#", "javascript:", "mailto:", "tel:")):
                     continue
                 sub_full = urljoin(p, sub_href)
                 sub_parsed = urlparse(sub_full)
+                if WORKER_EXTRAS and (any(sub_parsed.path.lower().endswith(ext) for ext in STATIC_ASSET_EXTENSIONS)
+                                      or is_foreign_locale_path(sub_full)):
+                    continue
                 if sub_parsed.netloc.lower().replace("www.", "") == domain:
                     if sub_full not in seen and sub_full not in crawl_queue:
                         combo = (a.get_text() or "").lower() + " " + sub_href.lower()
@@ -2139,8 +3059,74 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             )
             log.append(f"Crawled {p} (Found {len(people)} people, {len(emails)} emails so far)")
 
-    # 4. Executive Pattern Candidate Permutations
-    if domain and people:
+    if WORKER_EXTRAS and domain:
+        # email only drawn by JavaScript: render the contact page once
+        own_emails = [e for e in clean_emails(emails) if e.endswith("@" + domain)]
+        contact_pages = [u for u in tier1_pages if any(k in u.lower() for k in ("contact", "joindre", "coordonn"))]
+        if not own_emails and contact_pages and browser_budget > 0:
+            browser_budget -= 1
+            try:
+                rendered = await render(RenderIn(url=contact_pages[0], wait_ms=2000), x_worker_secret=WORKER_SECRET or None)
+                r_html = unmask_cloudflare_emails(rendered.get("html", ""))
+                if r_html and not is_block_page(r_html):
+                    r_emails = clean_emails(EMAIL_RE.findall(r_html))
+                    emails += r_emails
+                    phones += extract_valid_phones(clean_html_to_markdown(r_html))
+                    for dp in extract_people_from_dom(r_html):
+                        if not any(x["name"].lower() == dp["name"].lower() for x in people):
+                            people.append(dp)
+                    if r_emails:
+                        log.append(f"Contact page rendered in the browser: {', '.join(r_emails[:5])}")
+            except Exception as e:
+                log.append(f"Browser render of {contact_pages[0]} failed: {e}")
+
+        # linked sites of the other trade names (baldwin.studio)
+        sister_words = {w for w in name_tokens(clean_name, *input_trade_names) if len(w) >= 4 and w not in GUESS_SKIP_WORDS}
+        sister_hosts: List[str] = []
+        for a in BeautifulSoup(home_html or "", "html.parser").select("a[href]"):
+            h = urlparse(urljoin(f"https://{domain}", a.get("href", ""))).netloc.lower().replace("www.", "")
+            if (h and h != domain and h not in sister_hosts and not is_directory_host(h)
+                    and not any(b in h for b in BAD_HOSTS)
+                    and not any(sn in h for sn in ("facebook.", "instagram.", "linkedin.", "twitter.", "youtube.", "x.com", "tiktok."))
+                    and any(w in h.split(".")[0] for w in sister_words)):
+                sister_hosts.append(h)
+        for sh in sister_hosts[:2]:
+            urls_to_try = [f"https://{sh}"] + [f"https://{sh}{path}" for path in COMMON_CONTACT_PATHS[:5]]
+            pages = await asyncio.gather(*(fetch_text(u, allow_browser=False) for u in urls_to_try), return_exceptions=True)
+            got_e: List[str] = []
+            sis_txt = " ".join(clean_html_to_markdown(pg["html"]) for pg in pages
+                               if isinstance(pg, dict) and pg.get("html") and not is_block_page(pg["html"]))
+            sis_low = deaccent(sis_txt)
+            sis_label = sh.split(".")[0]
+            sis_other = [w for w in name_tokens(clean_name, *input_trade_names) if w not in sis_label]
+            sis_foreign = (bool(FOREIGN_LOCATION_RE.search(sis_txt) and not CANADA_RE.search(sis_txt))
+                           or foreign_site_reason(sh, sis_txt) is not None)
+            # the word in the host (sports in sportshopen) proves nothing, another word of the name has to be there
+            sis_named = any(word_in(w, sis_low) for w in (sis_other or sister_words))
+            if sis_foreign or not (sis_named or locality_ok(sis_txt, city_str)):
+                log.append(f"Linked site {sh} skipped: not about this company")
+                continue
+            for u, pg in zip(urls_to_try, pages):
+                if not isinstance(pg, dict) or not pg.get("html") or is_block_page(pg["html"]):
+                    continue
+                s_html = unmask_cloudflare_emails(pg["html"])
+                s_txt = clean_html_to_markdown(s_html)
+                found_e = [e for e in clean_emails(EMAIL_RE.findall(s_html)) if e.endswith("@" + sh) or e.endswith("@" + domain)]
+                got_e += found_e
+                emails += found_e
+                phones += extract_valid_phones(s_txt)
+                for dp in extract_people_from_dom(s_html) + extract_people_from_markdown(s_txt):
+                    if not any(x["name"].lower() == dp["name"].lower() for x in people):
+                        people.append(dp)
+                add_raw_source(u, s_html, ["sister_site", "email_regex", "phone_regex"], f"sister site:{sh}")
+            log.append(f"Sister website {sh} (other trade name) checked" + (f": {', '.join(sorted(set(got_e))[:5])}" if got_e else ""))
+        sync_state()
+
+    # address guesses from names (old behaviour, off by default)
+    skip_patterns = WORKER_EXTRAS and body.generate_patterns is False
+    if domain and people and skip_patterns:
+        log.append("Permutator skipped: the web app asked for no guessed emails (only emails found on pages)")
+    if domain and people and not skip_patterns:
         seen_emails_for_pattern = set(emails)
         for p_entry in people[:6]:
             candidates = generate_candidate_permutations(p_entry["name"], domain)
@@ -2151,7 +3137,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 p_entry["email"] = unused_patterns[0]
                 log.append(f"Permutator: Generated unique email for {p_entry['name']}")
 
-    # 5. Social Media & Public Profile Deep Mining
+    # social pages
     social_targets = [
         ("facebook.com", "facebook.com", f'site:facebook.com "{search_name}" {city_str}'),
         ("instagram.com", "instagram.com", f'site:instagram.com "{search_name}" {city_str}'),
@@ -2159,6 +3145,8 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         ("linkedin.com/in", "linkedin.com/in", f'site:linkedin.com/in "{search_name}" (president OR propriétaire OR directeur OR owner OR ceo OR fondat)'),
     ]
     for platform_key, social_key, sq in social_targets:
+        if not src_on({"facebook.com": "facebook", "instagram.com": "instagram"}.get(social_key, "linkedin")):
+            continue
         if social_key in socials and social_key != "linkedin.com/in":
             continue
         try:
@@ -2225,7 +3213,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         except Exception as e:
             log.append(f"{social_key} search failed: {e}")
 
-    # 5b. Targeted Executive Reconnaissance Search
+    # nobody found yet: search for the owner / president
     if not people:
         try:
             exec_query = f'"{clean_name}" (président OR propriétaire OR directeur OR dentiste OR dirigeant OR fondateur)'
@@ -2245,7 +3233,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         except Exception as e:
             log.append(f"Executive search failed: {e}")
 
-    # 6. User Custom Target Sites
+    # sites added by the user
     for extra in targets:
         try:
             hits = await search(f"site:{extra} {clean_name}")
@@ -2271,7 +3259,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         except Exception as e:
             log.append(f"Extra site {extra} failed: {e}")
 
-    # 7. Clean, Deduplicate & Prioritize Executive Personal vs. Generic Inboxes
+    # personal addresses before info@ / contact@
     cleaned_all_emails = clean_emails(emails)
     exec_emails = []
     generic_emails = []
@@ -2287,6 +3275,12 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         for em in exec_emails:
             if em.endswith("@" + domain):
                 derived = derive_executive_from_email(em, domain)
+                if derived and WORKER_EXTRAS:
+                    owner = person_for_mailbox(people, em)
+                    if owner is not None:
+                        owner["email"] = em
+                        log.append(f"Email {em} belongs to {owner['name']} ({owner.get('title') or 'no title'})")
+                        continue
                 if derived and not any(p["name"].lower() == derived["name"].lower() for p in people):
                     people.append(derived)
                     log.append(f"Derived executive contact from email {em}: {derived['name']}")
@@ -2295,7 +3289,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     phones = clean_phones(phones)[:5]
     verified_mx = {e: mx_ok(e.split("@")[-1]) for e in emails[:10]}
 
-    # 8. Reverse Cross-Check Engine
+    # cross-check outside addresses
     cross: Dict[str, Any] = {}
 
     async def check_identifier(value: str, kind: str):
@@ -2305,8 +3299,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         except Exception as ex:
             return value, None, ex
 
-    # For emails directly on the verified corporate domain, they are authoritative from the site.
-    # Only reverse cross-check external emails and phones across search engines.
+    # addresses on the company domain come from its own site; only check the others
     to_check_emails = [e for e in emails if not (domain and e.endswith("@" + domain))][:2]
     maps_phone = maps_result.get("phone") if isinstance(maps_result, dict) else None
     to_check_phones = [p for p in phones if p != maps_phone][:1]
@@ -2343,18 +3336,24 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             points = "; ".join(src.get("extraction_points", []))
             log.append(f"[RAW EXECUTION] {url} | Source: {source_type} | Points: {points}")
 
+    if WORKER_EXTRAS and person_name and not any(
+            deaccent(p.get("name") or "") == deaccent(person_name) for p in people):
+        people.insert(0, {"name": person_name, "title": "Propriétaire", "email": None, "phone": None})
+
     seen_people = set()
     deduped_people = []
     for p in people:
         name_clean = (p.get("name") or "").strip()
         if name_clean and name_clean.lower() not in seen_people:
             seen_people.add(name_clean.lower())
+            if (WORKER_EXTRAS and is_heading_not_person(name_clean, company_name)
+                    and not (person_name and deaccent(name_clean) == deaccent(person_name))):
+                log.append(f"Ignored '{name_clean}': a page heading or the company name, not a person")
+                continue
             deduped_people.append(p)
     people = deduped_people
 
-    # Institutional fallback: If no named individual was found, but the business has a verified
-    # web presence, phone, or email, create a structured institutional executive entry so the
-    # record is retained as an active contactable company instead of being purged.
+    # nobody by name: a "Direction - <company>" entry (the web app shows it only if asked)
     if not people and (domain or phones or emails):
         inst_email = next((e for e in emails if domain and e.endswith("@" + domain)), None)
         inst_phone = phones[0] if phones else None
@@ -2369,11 +3368,11 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     return {
         "ok": True,
         "domain": domain,
-        "emails": emails[:10],
-        "trusted_emails": trusted_emails[:10],
+        "emails": emails[: 40 if WORKER_EXTRAS else 10],
+        "trusted_emails": trusted_emails[: 40 if WORKER_EXTRAS else 10],
         "email_mx": verified_mx,
         "phones": phones,
-        "people": people[:25],
+        "people": people[: 40 if WORKER_EXTRAS else 25],
         "address": address,
         "socials": socials,
         "linkedin": socials.get("linkedin.com"),
@@ -2385,7 +3384,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     }
 
 
-# ---------------------------------------------------------------- SMTP Email Delivery Engine
+# ---------------------------------------------------------------- SMTP
 class SmtpBase(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
     host: str = ""
@@ -2497,7 +3496,7 @@ def _do_smtp_send(cfg: SmtpSendIn) -> Dict[str, Any]:
 @app.post("/smtp/test")
 async def smtp_test(body: SmtpBase, x_worker_secret: Optional[str] = Header(None)):
     verify_auth(x_worker_secret)
-    print(f"📧 [SMTP] Testing connection to {body.host}:{body.port} ({body.security})...", flush=True)
+    print(f"[SMTP] Testing connection to {body.host}:{body.port} ({body.security})...", flush=True)
     try:
         res = await asyncio.wait_for(asyncio.to_thread(_do_smtp_test, body), timeout=SMTP_TIMEOUT + 10)
         print(f"   [SMTP] Test result: {res.get('message')}", flush=True)
@@ -2509,7 +3508,7 @@ async def smtp_test(body: SmtpBase, x_worker_secret: Optional[str] = Header(None
 @app.post("/smtp/send")
 async def smtp_send(body: SmtpSendIn, x_worker_secret: Optional[str] = Header(None)):
     verify_auth(x_worker_secret)
-    print(f"📧 [SMTP] Sending email to {body.to} via {body.host}...", flush=True)
+    print(f"[SMTP] Sending email to {body.to} via {body.host}...", flush=True)
     try:
         result = await asyncio.wait_for(asyncio.to_thread(_do_smtp_send, body), timeout=SMTP_TIMEOUT + 20)
     except asyncio.TimeoutError:
