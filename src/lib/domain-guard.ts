@@ -111,7 +111,8 @@ export function emailMatchesCompany(email: string, companyName: string): boolean
 
   // 2. Combined company tokens (e.g. company "Boulangerie Gourmande" -> "boulangeriegourmande")
   const combined = toks.join("");
-  if (combined.length >= 4 && (local.includes(combined) || combined.includes(cleanedLocal))) {
+  // cleanedLocal is "" for contact@ / info@: an empty string is part of every name, so it must not count.
+  if (combined.length >= 4 && (local.includes(combined) || (cleanedLocal.length >= 4 && combined.includes(cleanedLocal)))) {
     return true;
   }
 

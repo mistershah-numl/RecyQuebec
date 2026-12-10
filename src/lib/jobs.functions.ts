@@ -13,7 +13,8 @@ import { createServerFn } from "@tanstack/react-start";
 import { MAX_ROW_TIMEOUT_SECONDS, MIN_ROW_TIMEOUT_SECONDS, parseDurationToSeconds } from "@/lib/duration";
 import { employeeBandFromSourceRow } from "@/lib/req";
 import { isRoleMailbox, type ExportedContact } from "@/lib/export-format";
-import { MAX_PARALLEL_ROWS, RUNNER_ONLINE_WINDOW_MS } from "@/lib/parallel";
+import { MAX_PARALLEL_ROWS, RUNNER_ONLINE_WINDOW_MS, runnerServesUser } from "@/lib/parallel";
+import { MAX_AI_PROMPTS, MAX_AI_PROMPT_CHARS, readSavedPrompts, type SavedAiPrompt } from "@/lib/ai-prompt";
 
 export const getSettings = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -252,6 +253,46 @@ export const updateProfile = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+/** The user's saved AI prompts (up to MAX_AI_PROMPTS) and which one is active (null = built-in). */
+export const getAiPrompts = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }): Promise<{ available: boolean; prompts: SavedAiPrompt[]; activeId: string | null }> => {
+    const { data, error } = await (context.supabase as any)
+      .from("user_settings")
+      .select("ai_prompts,active_ai_prompt_id")
+      .eq("user_id", context.userId)
+      .maybeSingle();
+    if (error) return { available: false, prompts: [], activeId: null };
+    const prompts = readSavedPrompts(data?.ai_prompts);
+    const activeId = prompts.some((p) => p.id === data?.active_ai_prompt_id) ? (data.active_ai_prompt_id as string) : null;
+    return { available: true, prompts, activeId };
+  });
+
+export const saveAiPrompts = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { prompts: SavedAiPrompt[]; activeId: string | null }) => {
+    if (!Array.isArray(input?.prompts)) throw new Error("prompts missing");
+    if (input.prompts.length > MAX_AI_PROMPTS) throw new Error(`At most ${MAX_AI_PROMPTS} prompts`);
+    for (const p of input.prompts) {
+      if (!p.body?.trim()) throw new Error(`"${p.name || "Prompt"}" is empty`);
+      if (p.body.length > MAX_AI_PROMPT_CHARS) throw new Error(`"${p.name}" is longer than ${MAX_AI_PROMPT_CHARS} characters`);
+    }
+    return input;
+  })
+  .handler(async ({ data, context }) => {
+    const prompts = readSavedPrompts(data.prompts);
+    const activeId = data.activeId && prompts.some((p) => p.id === data.activeId) ? data.activeId : null;
+    const { error } = await (context.supabase as any)
+      .from("user_settings")
+      .upsert({ user_id: context.userId, ai_prompts: prompts, active_ai_prompt_id: activeId }, { onConflict: "user_id" });
+    if (error) {
+      if (/ai_prompts|active_ai_prompt_id/.test(error.message))
+        throw new Error("Run supabase/migrations/20261210120000_user_ai_prompts.sql in the Supabase SQL editor first.");
+      throw new Error(error.message);
+    }
+    return { ok: true, prompts, activeId };
+  });
+
 export const createJob = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator(
@@ -267,6 +308,23 @@ export const createJob = createServerFn({ method: "POST" })
     }) => input,
   )
   .handler(async ({ data, context }) => {
+    // The AI instructions active in Settings go with the batch, so every row of it
+    // (web app or runner) uses the same prompt even if Settings change later.
+    const targets: Record<string, unknown> = { ...data.targets };
+    delete targets["aiPrompt"];
+    delete targets["aiPromptName"];
+    const { data: promptSettings, error: promptError } = await (context.supabase as any)
+      .from("user_settings")
+      .select("ai_prompts,active_ai_prompt_id")
+      .eq("user_id", context.userId)
+      .maybeSingle();
+    if (!promptError && promptSettings?.active_ai_prompt_id) {
+      const active = readSavedPrompts(promptSettings.ai_prompts).find((p) => p.id === promptSettings.active_ai_prompt_id);
+      if (active) {
+        targets["aiPrompt"] = active.body;
+        targets["aiPromptName"] = active.name;
+      }
+    }
     const { data: job, error } = await context.supabase
       .from("batch_jobs")
       .insert({
@@ -274,7 +332,7 @@ export const createJob = createServerFn({ method: "POST" })
         name: data.name.slice(0, 160),
         file_name: data.file_name.slice(0, 200),
         model: data.model,
-        targets: data.targets as never,
+        targets: targets as never,
         start_row: data.start_row,
         end_row: data.end_row,
         source_headers: (data.source_headers ?? []).slice(0, 60),
@@ -803,13 +861,21 @@ export const getRunnerStatus = createServerFn({ method: "GET" })
     const since = new Date(Date.now() - 10 * 60_000).toISOString();
     const { data, error } = await (context.supabase as any)
       .from("worker_runners")
-      .select("id,hostname,label,status,max_concurrency,active_rows,rows_done,rows_failed,last_seen,backends,meta")
+      .select("id,user_id,hostname,label,status,max_concurrency,active_rows,rows_done,rows_failed,last_seen,backends,meta")
       .gt("last_seen", since)
       .order("last_seen", { ascending: false })
       .limit(10);
     if (error) return { available: false, runners: [] };
+    // Only runners that take THIS user's batches (see runnerServesUser).
+    const { data: mySettings } = await (context.supabase as any)
+      .from("user_settings")
+      .select("osint_worker_url")
+      .eq("user_id", context.userId)
+      .maybeSingle();
+    const myUrl = (mySettings as { osint_worker_url?: string | null } | null)?.osint_worker_url ?? null;
     const now = Date.now();
-    const runners: RunnerInfo[] = ((data ?? []) as any[]).map((r) => ({
+    const mine = ((data ?? []) as any[]).filter((r) => runnerServesUser(r, context.userId, myUrl));
+    const runners: RunnerInfo[] = mine.map((r) => ({
       id: String(r.id),
       hostname: String(r.hostname ?? ""),
       label: r.label ?? null,

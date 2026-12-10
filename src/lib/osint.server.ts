@@ -14,6 +14,7 @@
 //    boilerplate filters, and correlates evidence across Quebec public records.
 // ============================================================================
 
+import { EMAIL_IN_TEXT_RE, isPlaceholderEmail } from "./email-junk";
 import { isBlockedSite, isFreeMailDomain, emailMatchesCompany, cleanDomain } from "./domain-guard";
 
 const UA =
@@ -244,6 +245,8 @@ export type OsintOptions = {
   institutionalFallback?: boolean | undefined;
   /** Cancels outstanding work when this company reaches its deadline. */
   signal?: AbortSignal | undefined;
+  /** When this company's deadline ends (ms since epoch): the worker is told to stop in time. */
+  deadlineAt?: number | undefined;
 };
 
 export type Evidence = {
@@ -511,6 +514,10 @@ export async function workerOsint(input: {
   /** Contact named in the uploaded file: the worker looks for this person's own address. */
   contact_name?: string | null;
   contact_title?: string | null;
+  /** Phone given in the uploaded file: a guessed site must show it (or the address) to be accepted. */
+  contact_phone?: string | null;
+  /** Seconds the worker may spend before returning what it has found. */
+  time_budget_s?: number;
   /** Website given in the uploaded file: crawled directly instead of searched for. */
   domain?: string | null;
 }, parentSignal?: AbortSignal): Promise<WorkerOsintResult | null> {
@@ -521,7 +528,8 @@ export async function workerOsint(input: {
     const ctrl = new AbortController();
     const abort = () => ctrl.abort();
     parentSignal?.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => ctrl.abort(), 200_000);
+    const budgetMs = typeof input.time_budget_s === "number" ? (input.time_budget_s + 25) * 1000 : 200_000;
+    const timer = setTimeout(() => ctrl.abort(), Math.min(200_000, budgetMs));
     const res = await fetch(`${base.replace(/\/$/, "")}/osint`, {
       method: "POST",
       headers: {
@@ -562,6 +570,7 @@ export async function workerOsint(input: {
         .map((e) => e.trim().toLowerCase())
         .filter((e) => {
           if (DUMMY_EMAIL_PATTERNS.test(e)) return false;
+          if (isPlaceholderEmail(e)) return false;
           // hosting firewall / abuse mailboxes and website vendors (site-firewall@d2cmedia.ca)
           if (/^(?:site-firewall|firewall|abuse|postmaster|hostmaster|mailer-daemon|dmca)@/.test(e)) return false;
           const at = e.split("@");
@@ -861,8 +870,9 @@ export async function webSearch(query: string): Promise<{ links: string[]; snipp
 }
 
 function collectEmails(text: string, domainHint: string | null, companyName?: string | null): string[] {
-  return Array.from(new Set((text.match(EMAIL_RE) ?? []).map((e) => e.toLowerCase())))
+  return Array.from(new Set((text.match(EMAIL_IN_TEXT_RE) ?? []).map((e) => e.toLowerCase())))
     .filter((e) => !/\.(png|jpg|jpeg|gif|svg|webp|css|js)$/.test(e))
+    .filter((e) => !isPlaceholderEmail(e))
     .filter((e) => {
       const at = e.split("@");
       const local = at[0]?.trim();
@@ -1231,18 +1241,74 @@ export function emailPatterns(personName: string, domain: string): string[] {
   ];
 }
 
-async function probeDomainGuess(token: string): Promise<string | null> {
+/** Something on the page that only this company has: its phone, postal code or city. */
+function pageShowsCompany(
+  html: string,
+  anchor: { phone?: string | null; postal?: string | null; city?: string | null; name?: string | null },
+): boolean {
+  const text = stripHtml(html).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  // the title, not the text: contractors list "Hotel de ville de ..." among their projects
+  const title = (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  const companyName = (anchor.name ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const townRe = /\b(?:township of|municipalite (?:de|d'|du)|ville de|city of|town of|canton de)\b/;
+  if (townRe.test(title) && !townRe.test(companyName)) return false;
+  if (/suspected phishing|deceptive site ahead/.test(text)) return false;
+  const nameWords = (anchor.name ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4);
+  if (nameWords.length && !nameWords.some((w) => text.includes(w))) return false;
+  const digits = text.replace(/\D/g, "");
+  const phone = (anchor.phone ?? "").replace(/\D/g, "").slice(-10);
+  const postal = (anchor.postal ?? "").replace(/\s+/g, "").toLowerCase();
+  const cityWords = (anchor.city ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .split(/[^a-z]+/)
+    .filter((w) => w.length >= 4 && w !== "saint" && w !== "sainte" && w !== "quebec");
+  let checked = false;
+  if (phone.length === 10) {
+    checked = true;
+    if (digits.includes(phone) || digits.includes(phone.slice(3))) return true;
+  }
+  if (/^[a-z]\d[a-z]\d[a-z]\d$/.test(postal)) {
+    checked = true;
+    if (text.replace(/\s+/g, "").includes(postal)) return true;
+  }
+  if (cityWords.length) {
+    checked = true;
+    if (cityWords.some((w) => new RegExp(`\\b${w}\\b`).test(text))) return true;
+  }
+  return !checked;
+}
+
+async function probeDomainGuess(
+  token: string,
+  anchor: { phone?: string | null; postal?: string | null; city?: string | null; name?: string | null } = {},
+  skip: Set<string> = new Set(),
+): Promise<string | null> {
   if (token.length < 4) return null;
   const tlds = [".com", ".ca", ".qc.ca", ".net"];
   for (const tld of tlds) {
     const host = `${token}${tld}`;
+    if (skip.has(host)) continue;
     try {
       const res = await fetch(`https://${host}`, {
-        method: "HEAD",
-        signal: AbortSignal.timeout(2500),
+        signal: AbortSignal.timeout(4000),
         headers: { "user-agent": UA },
       });
-      if (res.ok) return host;
+      if (!res.ok) continue;
+      // a guess that redirects to another business, or never names the company / its city, is not its site
+      const landed = hostOf(res.url) ?? host;
+      if (landed !== host && !landed.endsWith(`.${host}`) && !landed.includes(token.slice(0, 5))) continue;
+      const html = await res.text().catch(() => "");
+      if (html && pageShowsCompany(html.slice(0, 400_000), anchor)) return host;
     } catch {
       // try next
     }
@@ -1463,11 +1529,11 @@ export async function gatherEvidence(
     /** Active trade names / DBA from REQ, e.g. ["NETTOYEUR INDUSTRIEL PRO/MAX"]. */
     trade_names?: string[] | undefined;
     /** What the uploaded file already says about the contact and the website. */
-    known_contact?: { name: string | null; title: string | null; website: string | null } | undefined;
+    known_contact?: { name: string | null; title: string | null; website: string | null; phone?: string | null } | undefined;
   },
   options: OsintOptions = {},
 ): Promise<Evidence> {
-  const opt: Required<Omit<OsintOptions, "keywords" | "region" | "customSites" | "signal">> & {
+  const opt: Required<Omit<OsintOptions, "keywords" | "region" | "customSites" | "signal" | "deadlineAt">> & {
     keywords: string;
     region: string;
     customSites: string[];
@@ -1510,7 +1576,10 @@ export async function gatherEvidence(
     institutional_fallback: options.institutionalFallback === true,
     contact_name: company.known_contact?.name ?? null,
     contact_title: company.known_contact?.title ?? null,
+    contact_phone: company.known_contact?.phone ?? null,
     domain: company.known_contact?.website ?? null,
+    // leave ~70 s after the worker for checks, AI and saving
+    ...(options.deadlineAt ? { time_budget_s: Math.max(30, Math.round((options.deadlineAt - Date.now()) / 1000) - 70) } : {}),
     sources: {
       linkedin: opt.linkedin !== false,
       facebook: opt.facebook !== false,
@@ -1762,7 +1831,17 @@ export async function gatherEvidence(
   }
 
   if (!domain && opt.domainGuess) {
-    const guessed = await probeDomainGuess(token);
+    // Guesses the worker already opened and turned down are not taken back here.
+    const workerSkipped = new Set<string>();
+    for (const line of tool?.fullLog ?? []) {
+      const m = /Guessed domain (\S+) skipped/.exec(line);
+      if (m) workerSkipped.add(m[1]!.toLowerCase());
+    }
+    const guessed = await probeDomainGuess(
+      token,
+      { phone: company.known_contact?.phone ?? null, postal: company.postal_code ?? null, city: company.city, name: company.clean_name },
+      workerSkipped,
+    );
     if (guessed) {
       domain = guessed;
       candidate = `https://${guessed}`;
@@ -2113,12 +2192,17 @@ export async function scrapeProposedSite(
   domain: string,
   postalHint: string | null,
   signal?: AbortSignal,
+  anchor?: { phone?: string | null; postal?: string | null; city?: string | null; name?: string | null },
 ): Promise<{ pages: number; emails: string[]; phones: string[]; address: string | null }> {
   const d = domain.toLowerCase().replace(/^www\./, "");
   const urls = [`https://${d}`, `https://${d}/contact`, `https://${d}/nous-joindre`, `https://${d}/contactez-nous`];
   const pages = await Promise.all(urls.map((u) => safeFetch(u, 8000, signal).catch(() => null)));
   const text = pages.filter(Boolean).map((p) => stripHtml(p!).slice(0, 15000)).join("\n");
   if (!text) return { pages: 0, emails: [], phones: [], address: null };
+  // the AI can name the wrong business: its site has to show this company's phone, postal code or city
+  if (anchor && !pageShowsCompany(pages.filter(Boolean).join("\n"), anchor)) {
+    return { pages: 0, emails: [], phones: [], address: null };
+  }
   return {
     pages: pages.filter(Boolean).length,
     emails: collectEmails(text, d).filter((e) => e.endsWith(`@${d}`) || e.endsWith(`.${d}`)).slice(0, 5),

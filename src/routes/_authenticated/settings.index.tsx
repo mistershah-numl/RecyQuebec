@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { AppShell } from "@/components/AppShell";
+import { AiPromptsCard } from "@/components/AiPromptsCard";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -530,6 +531,8 @@ function SettingsPage() {
           </CardContent>
         </Card>
 
+
+        <AiPromptsCard />
 
         <Card>
           <CardHeader>

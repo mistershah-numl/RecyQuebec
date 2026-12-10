@@ -27,9 +27,14 @@ import {
   isEducationalDomain,
   isEducationalInstitution,
   emailMatchesCompany,
+  domainResemblesName,
   cleanDomain,
 } from "./domain-guard";
-import { MAX_IN_APP_PARALLEL_ROWS, RUNNER_ONLINE_WINDOW_MS } from "./parallel";
+import { MAX_IN_APP_PARALLEL_ROWS, RUNNER_ONLINE_WINDOW_MS, runnerServesUser } from "./parallel";
+import { buildSystemPrompt } from "./ai-prompt";
+import { localMatchesPerson } from "./person-match";
+import { cleanDbText, cleanForDb, compactLogLine, isLargeBatch } from "./db-text";
+import { isPlaceholderEmail } from "./email-junk";
 
 const DEFAULT_BATCH_SIZE = 2; // system default: one bounded concurrent wave per invocation
 export const MIN_BATCH_SIZE = 1;
@@ -200,30 +205,7 @@ export class BlockedError extends Error {
   }
 }
 
-const SYSTEM_PROMPT = `You are an OSINT B2B contact researcher for Quebec (Canada) companies.
-Your job: independently find this company's accurate details from everything you can reach
-or recall. You may also be shown what an OSINT scraper already found — treat it only as a
-reference to compare against; return your own values when they are more accurate.
-You are asked about a real, registered Quebec business. Recall everything you actually know
-about it from public sources: its own website, Pages Jaunes / Yellow Pages / Canada411,
-Zone Réno, RBQ / CMEQ / VériBât licence pages, the Registraire des entreprises (NEQ),
-LinkedIn, Facebook and local directories.
-Return: the official web domain, the company's public street address, its main phone number,
-a business email address, and a senior person (owner, president, CEO, general manager) with
-their title, when you know them.
-Rules:
-- Report facts you actually recall for THIS exact company in this exact city. Do not fabricate.
-- NEVER construct, guess or derive an email address (no first.last@domain, no info@domain
-  "because the domain exists"). Only return an email you have actually seen published for this
-  company; otherwise return null. Addresses that cannot be found on a public page are discarded.
-- A generic company mailbox (info@, contact@, ventes@ on the company's OWN domain) is a good
-  answer only when you have seen it published and no named mailbox is public — say so in "source".
-- Phone: Canadian format, e.g. 514-371-9485. Address: full street, city, province, postal code.
-- Never return a mailbox, domain or phone belonging to a marketplace, hosting provider,
-  directory or unrelated business (amazon.com, google.com, wix, shopify, godaddy…).
-- Return null only for the fields you genuinely do not know; still fill the ones you do.
-- "source" must describe where each value comes from (e.g. "company website + CMEQ licence page").
-Answer with STRICT JSON only: {"domain":string|null,"website":string|null,"executive_name":string|null,"title":string|null,"email":string|null,"phone":string|null,"address":string|null,"source":string,"people":[{"name":string,"title":string,"email":string|null,"phone":string|null}]}`;
+const SYSTEM_PROMPT = buildSystemPrompt(null);
 
 
 /** Cache of "requested Gemini model -> model that actually exists on this key". */
@@ -268,6 +250,7 @@ async function callModel(
   keys: Record<string, string | null>,
   prompt: string,
   signal?: AbortSignal,
+  systemPrompt: string = SYSTEM_PROMPT,
 ): Promise<Record<string, unknown>> {
   const cfg = resolveProvider(model, keys);
   const isAnthropic = cfg.url.includes("anthropic.com");
@@ -278,14 +261,14 @@ async function callModel(
       ? {
           model: modelId,
           max_tokens: 400,
-          system: SYSTEM_PROMPT,
+          system: systemPrompt,
           messages: [{ role: "user", content: prompt }],
         }
       : {
           model: modelId,
           ...(modelId.startsWith("gpt-5.6") ? { reasoning_effort: "none" } : {}),
           messages: [
-            { role: "system", content: SYSTEM_PROMPT },
+            { role: "system", content: systemPrompt },
             { role: "user", content: prompt },
           ],
         };
@@ -434,6 +417,7 @@ function nameTokens(name: string): string[] {
     .filter((t) => t.length >= 3);
 }
 
+
 /**
  * Multi-signal verification. An address is only "Verified" when the mail
  * domain really accepts mail AND the address is corroborated by independent
@@ -504,7 +488,15 @@ export async function assessEmail(email: string, ctx: AssessContext, signal?: Ab
 
   // Company match: does the local part directly identify the company name?
   // Vital for Quebec & Canadian SMBs that use Gmail/Hotmail/Videotron (e.g. gourmandelice30@gmail.com).
-  const companyMatch = Boolean(ctx.companyName && emailMatchesCompany(email, ctx.companyName));
+  // An address on some other business's domain (web agency footer, supplier) only
+  // counts as the company's when that domain itself carries the company name.
+  const offDomain = Boolean(ctx.companyDomain && !onCompanyDomain && !freemail && !isEdu);
+  signals["off_domain"] = offDomain;
+  const companyMatch = Boolean(
+    ctx.companyName &&
+      emailMatchesCompany(email, ctx.companyName) &&
+      (!offDomain || domainResemblesName(domain, ctx.companyName)),
+  );
   signals["company_match"] = companyMatch;
   if (companyMatch) {
     reasons.push(`Mailbox explicitly matches company name (${ctx.companyName})`);
@@ -521,12 +513,7 @@ export async function assessEmail(email: string, ctx: AssessContext, signal?: Ab
   // Name match: does the local part actually match the executive's name?
   let nameMatch = false;
   if (ctx.personName) {
-    const tokens = nameTokens(ctx.personName);
-    const flat = local.replace(/[^a-z]/g, "");
-    nameMatch = tokens.some((t) => flat.includes(t));
-    const initialsMatch =
-      tokens.length >= 2 && flat.startsWith(tokens[0]![0]!) && flat.includes(tokens[1]!);
-    nameMatch = nameMatch || initialsMatch;
+    nameMatch = localMatchesPerson(local, ctx.personName);
   }
   signals["name_match"] = nameMatch;
   if (nameMatch) reasons.push(`Local part matches executive (${ctx.personName})`);
@@ -553,8 +540,15 @@ export async function assessEmail(email: string, ctx: AssessContext, signal?: Ab
   let confidence: number;
   let status: EmailAssessment["status"];
 
-  if (hasExecutive) {
-    if (mentions >= 2 && (nameMatch || mentions >= 2)) {
+  if (offDomain && !companyMatch) {
+    // Published, but on another business's domain: never Verified.
+    confidence = nameMatch ? 3 : 2;
+    status = nameMatch ? "MX Verified" : "Unverified";
+    reasons.push(
+      `Address is on ${domain}, not on the company's site (${ctx.companyDomain}) — not proven to be the company's mailbox`,
+    );
+  } else if (hasExecutive) {
+    if (mentions >= 2 && nameMatch) {
       confidence = 5;
       status = "Verified";
       reasons.push(
@@ -630,6 +624,11 @@ export type EnrichTargets = {
   useAiFallback?: boolean;
   /** Skip the OSINT crawl entirely and rely on the AI agent only. */
   skipOsint?: boolean;
+  /** AI instructions active in Settings when the batch was created (missing = built-in prompt). */
+  aiPrompt?: string | null;
+  aiPromptName?: string | null;
+  /** Set while a row runs (not stored): when its deadline ends, in ms since epoch. */
+  deadlineAt?: number;
   /**
    * Minimum OSINT confidence (0-5) that is good enough to skip the AI agent.
    * 0 = only call AI when OSINT found nothing usable (default).
@@ -818,7 +817,8 @@ function emailMatchesPerson(email: string, person: { name: string }): boolean {
     .filter((x) => x.length >= 2);
   if (parts.length === 0) return false;
   const lastName = parts[parts.length - 1]!;
-  if (lastName.length >= 3 && bare.includes(lastName)) return true;
+  // r.provencher@ is not Jean Provencher: the first name / initial has to fit too.
+  if (lastName.length >= 3 && bare.includes(lastName)) return localMatchesPerson(local, person.name);
   const firstName = parts[0]!;
   if (bare === `${firstName}${lastName}` || bare === `${firstName[0]}${lastName}` || bare === `${lastName}${firstName[0]}`) {
     return true;
@@ -1065,7 +1065,7 @@ export async function enrichCompany(
         address: inputAddress ?? undefined,
         activity: inputActivity ?? undefined,
         trade_names: inputTradeNames,
-        known_contact: known.name || known.website ? { name: known.name, title: known.title, website: known.website } : undefined,
+        known_contact: known.name || known.website || known.phone ? { name: known.name, title: known.title, website: known.website, phone: known.phone } : undefined,
       },
       {
         registry: targets.registry,
@@ -1077,6 +1077,7 @@ export async function enrichCompany(
         // Never guess addresses from names, whatever older batch settings say.
         patternEmails: false,
         institutionalFallback: targets.institutionalFallback === true,
+        deadlineAt: targets.deadlineAt,
         keywords: targets.keywords,
         region: targets.region,
         countryLock: targets.countryLock,
@@ -1105,8 +1106,11 @@ export async function enrichCompany(
     if (known.name && !evidence.people[0]!.email) evidence.people[0]!.email = known.email;
   }
   if (known.phone && targets.phone !== false) {
+    // The phone in the uploaded file is the main phone; numbers found on the web stay as alternates.
     const digits = known.phone.replace(/\D/g, "").slice(-10);
-    if (!evidence.phones.some((p) => p.replace(/\D/g, "").endsWith(digits))) evidence.phones.push(known.phone);
+    const same = evidence.phones.findIndex((p) => p.replace(/\D/g, "").endsWith(digits));
+    const filePhone = same >= 0 ? evidence.phones[same]! : known.phone;
+    evidence.phones = [filePhone, ...evidence.phones.filter((_, i) => i !== same)];
   }
   if (known.website && !evidence.domain) evidence.domain = known.website;
 
@@ -1174,7 +1178,12 @@ export async function enrichCompany(
     references,
     source_score: sourceScore,
     source_score_label: scoreLabel(sourceScore),
-    extracted_sources: evidence.rawExecutionSources?.slice(0, 10),
+    // a short HTML preview per source is enough for the batch page (full pages were ~17 KB per record)
+    extracted_sources: evidence.rawExecutionSources?.slice(0, 8).map((s) =>
+      s && typeof s === "object" && typeof (s as { html_preview?: unknown }).html_preview === "string"
+        ? { ...s, html_preview: (s as { html_preview: string }).html_preview.slice(0, 300) }
+        : s,
+    ),
     socials: evidence.socials,
   };
   if (references.length) {
@@ -1205,7 +1214,7 @@ export async function enrichCompany(
   // Drop platform/support/marketplace mailboxes (amazon.com, lightinthebox.com, wixpress.com…)
   // and template dummy placeholders (nom@exemple.com, support@securityeye.com…)
   const scrapedEmails = evidence.emails.filter((e) => {
-    if (DUMMY_EMAIL_PATTERNS.test(e)) return false;
+    if (DUMMY_EMAIL_PATTERNS.test(e) || isPlaceholderEmail(e)) return false;
     if (/^(?:site-firewall|firewall|abuse|postmaster|hostmaster|mailer-daemon|dmca)@/i.test(e)) return false;
     const at = e.split("@");
     if (at.length !== 2) return false;
@@ -1560,8 +1569,12 @@ provider, marketplace or cookie tool. Name the website even if unsure of the ema
 Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
 
 
-  await onStep(`No corroborated email from OSINT — asking AI (${model}) on the scraped evidence`, "warn");
-  const ai = await callModel(model, keys, prompt, signal);
+  await onStep(
+    `No corroborated email from OSINT — asking AI (${model}) on the scraped evidence` +
+      (targets.aiPrompt ? ` · your prompt "${targets.aiPromptName ?? "custom"}"` : ""),
+    "warn",
+  );
+  const ai = await callModel(model, keys, prompt, signal, buildSystemPrompt(targets.aiPrompt));
   const aiText = (field: string): string | null => {
     const v = ai[field];
     return typeof v === "string" && v.trim() ? v.trim() : null;
@@ -1611,11 +1624,16 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
   let siteFound: { pages: number; emails: string[]; phones: string[]; address: string | null } | null = null;
   if (aiDomain && !isVendorDomain(aiDomain) && aiDomain !== evidence.domain) {
     const { scrapeProposedSite } = await import("./osint.server");
-    siteFound = await scrapeProposedSite(aiDomain, row.postal_code ?? null, signal).catch(() => null);
+    siteFound = await scrapeProposedSite(aiDomain, row.postal_code ?? null, signal, {
+      phone: known.phone,
+      postal: row.postal_code ?? null,
+      city: row.city,
+      name: clean,
+    }).catch(() => null);
     await onStep(
       siteFound?.pages
         ? `Read AI-suggested site ${aiDomain}: ${siteFound.emails.length} email(s), ${siteFound.phones.length} phone(s)${siteFound.address ? ", address" : ""}`
-        : `AI-suggested site ${aiDomain} could not be opened`,
+        : `AI-suggested site ${aiDomain} could not be opened or does not show this company (name, phone, postal code or city)`,
       siteFound?.pages ? "info" : "warn",
     );
     if (siteFound?.emails.length && (!aiEmail || !siteFound.emails.includes(aiEmail))) aiEmail = siteFound.emails[0]!;
@@ -1634,7 +1652,8 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
 
   // The company's own domain is only what OSINT or the model asserted — never
   // the domain of the proposed mailbox, which would self-confirm any address.
-  const companyDomain = evidence.domain || (isVendorDomain(aiDomain) || !(siteConfirmsAi || aiDomain) ? null : aiDomain);
+  // An AI-named site counts only when it opened and showed this company.
+  const companyDomain = evidence.domain || (isVendorDomain(aiDomain) || !siteConfirmsAi ? null : aiDomain);
   let domain = companyDomain || (email?.includes("@") ? email.split("@")[1]! : null);
 
   let verification: EnrichResult["verification_status"] = "Unverified";
@@ -1789,7 +1808,7 @@ export async function writeWithRetry(
 }
 
 async function log(db: AnySupabase, jobId: string, userId: string, message: string, level = "info") {
-  await writeWithRetry(() => db.from("job_logs").insert({ job_id: jobId, user_id: userId, message, level }), 3);
+  await writeWithRetry(() => db.from("job_logs").insert({ job_id: jobId, user_id: userId, message: cleanDbText(message), level }), 3);
 }
 
 /**
@@ -1818,7 +1837,7 @@ function createBufferedJobLog(db: AnySupabase, jobId: string, userId: string, fl
   const timer = setInterval(() => void flush(), flushMs);
   return {
     write(message: string, level: string) {
-      pending.push({ job_id: jobId, user_id: userId, message, level, created_at: new Date().toISOString() });
+      pending.push({ job_id: jobId, user_id: userId, message: cleanDbText(message), level, created_at: new Date().toISOString() });
       if (pending.length >= 400) void flush();
     },
     async close() {
@@ -1856,9 +1875,13 @@ export type RowRunContext = {
 export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<RowOutcome> {
   const { db, job, keys, rowTimeoutSeconds } = ctx;
   const jobId: string = job.id;
+  const largeBatch = isLargeBatch(job);
   const emit = async (message: string, level = "info") => {
-    if (ctx.writeLog) await ctx.writeLog(message, level);
-    else await log(db, jobId, job.user_id, message, level);
+    if (ctx.writeLog) await ctx.writeLog(message, level); // the runner compacts its own database copy
+    else {
+      const stored = largeBatch ? compactLogLine(message) : message;
+      if (stored !== null) await log(db, jobId, job.user_id, stored, level);
+    }
   };
   const label = `[${row.row_index + 1}] ${cleanCompanyName(row.company_name)}`;
   // The 15 s interval below already keeps the row alive; per-step heartbeats
@@ -1888,7 +1911,14 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
       }, rowTimeoutSeconds * 1000);
     });
     const result = await Promise.race([
-      enrichCompany(row, job.model, keys, job.targets ?? {}, step, abortController.signal),
+      enrichCompany(
+        row,
+        job.model,
+        keys,
+        { ...((job.targets ?? {}) as EnrichTargets), deadlineAt: Date.now() + rowTimeoutSeconds * 1000 },
+        step,
+        abortController.signal,
+      ),
       timeout,
     ]);
 
@@ -2057,7 +2087,17 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
       }
     }
 
-    const { error: saveError } = await writeWithRetry(() => db.from("contacts").insert({
+    // "Invalid" describes an email address; a record without one is just unverified.
+    if (!result.email && result.verification_status === "Invalid") result.verification_status = "Unverified";
+    // No email and no website left (both dropped as wrong): nothing on the web is proven for it.
+    if (!result.email && !result.domain && result.confidence > 0) {
+      result.verification_details = { ...(result.verification_details ?? {}), score_before_domain_dropped: result.confidence };
+      result.confidence = 0;
+    }
+    if (largeBatch && result.source && result.source.length > 1500) {
+      result.source = `${result.source.slice(0, 1499)}…`; // full trail stays in the batch log
+    }
+    const contactRow = cleanForDb({
       user_id: job.user_id,
       job_id: jobId,
       neq: row.neq,
@@ -2081,7 +2121,15 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
       company_status: result.company_status,
       email_type: result.email_type,
       verification_details: result.verification_details,
-    }));
+    });
+    let { error: saveError } = await writeWithRetry(() => db.from("contacts").insert(contactRow));
+    if (saveError && /unicode|escape sequence|invalid byte|character/i.test(String(saveError.message ?? saveError))) {
+      // Something in the collected page details still cannot be stored: keep the record, drop the details.
+      await step(`Database refused part of the details (${saveError.message ?? saveError}) — saving the record without them`, "warn");
+      ({ error: saveError } = await writeWithRetry(() =>
+        db.from("contacts").insert({ ...contactRow, source: (contactRow.source ?? "").slice(0, 500), verification_details: { reasons: (result.verification_details as { reasons?: string[] } | null)?.reasons ?? [] } as never }),
+      ));
+    }
     if (saveError) {
       // Throwing re-queues the row (up to the retry limit) instead of
       // marking it done with nothing saved.
@@ -2157,7 +2205,7 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
 
         if (exec.email) seenEmailsForThisCompany.add(exec.email.toLowerCase());
 
-        const { error: execSaveError } = await writeWithRetry(() => db.from("contacts").insert({
+        const { error: execSaveError } = await writeWithRetry(() => db.from("contacts").insert(cleanForDb({
           user_id: job.user_id,
           job_id: jobId,
           neq: row.neq,
@@ -2188,7 +2236,7 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
             role_type: "leadership_team",
             primary_executive: result.executive_name,
           },
-        }));
+        })));
         if (execSaveError) {
           await step(`Could not save executive ${exec.name}: ${execSaveError.message ?? String(execSaveError)}`, "warn");
           continue;
@@ -2307,24 +2355,26 @@ const runnerCache = new Map<string, { at: number; online: boolean }>();
  * this user. Missing table (migration not applied) or any error → false, so
  * in-app processing keeps working exactly as before.
  */
-export async function isRunnerOnline(db: AnySupabase, userId: string): Promise<boolean> {
-  const cached = runnerCache.get(userId);
+export async function isRunnerOnline(db: AnySupabase, userId: string, userWorkerUrl?: string | null): Promise<boolean> {
+  const cacheKey = `${userId}|${userWorkerUrl ?? ""}`;
+  const cached = runnerCache.get(cacheKey);
   if (cached && Date.now() - cached.at < 10_000) return cached.online;
   let online = false;
   try {
     const since = new Date(Date.now() - RUNNER_ONLINE_WINDOW_MS).toISOString();
     const { data, error } = await db
       .from("worker_runners")
-      .select("id")
+      .select("id,user_id,meta")
       .eq("status", "online")
       .gt("last_seen", since)
       .or(`user_id.is.null,user_id.eq.${userId}`)
-      .limit(1);
-    online = !error && Array.isArray(data) && data.length > 0;
+      .limit(20);
+    online =
+      !error && Array.isArray(data) && data.some((r: any) => runnerServesUser(r, userId, userWorkerUrl ?? null));
   } catch {
     online = false;
   }
-  runnerCache.set(userId, { at: Date.now(), online });
+  runnerCache.set(cacheKey, { at: Date.now(), online });
   return online;
 }
 
@@ -2343,15 +2393,15 @@ export async function processJobBatch(
   // A dedicated runner (supercomputer / server, see osint-worker/README.md) is processing
   // the queue: the web app must not compete with it, otherwise every open tab
   // and the cron hook add a second stream of writes against the same database.
-  if (await isRunnerOnline(db, job.user_id)) {
-    return { ok: true, reason: "runner", processed: 0, status: job.status };
-  }
-
   const { data: settings } = await db
     .from("user_settings")
     .select("*")
     .eq("user_id", job.user_id)
     .maybeSingle();
+  const ownWorkerUrl = (settings as { osint_worker_url?: string | null } | null)?.osint_worker_url ?? null;
+  if (await isRunnerOnline(db, job.user_id, ownWorkerUrl)) {
+    return { ok: true, reason: "runner", processed: 0, status: job.status };
+  }
   const batchSize = resolveParallelRows(job, settings, MAX_BATCH_SIZE);
   const rowTimeoutSeconds = resolveRowTimeoutSeconds(settings);
 

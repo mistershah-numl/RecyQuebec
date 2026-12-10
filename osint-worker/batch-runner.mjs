@@ -21826,7 +21826,7 @@ function cleanCompanyName(raw) {
 			const last = parts[parts.length - 1].toLowerCase().replace(/[.,]/g, "");
 			if (LEGAL_SUFFIXES.includes(last) || LEGAL_SUFFIXES.includes(last + ".")) {
 				parts.pop();
-				name = parts.join(" ").replace(/[,\s]+$/, "");
+				name = parts.join(" ").replace(/[,\s&+\-/]+$/, "");
 				changed = true;
 			}
 		}
@@ -22259,6 +22259,66 @@ function isRoleMailbox(email) {
 	const first = local.split(/[._+\-\d]+/).filter(Boolean)[0] ?? "";
 	return ROLE_MAILBOX.test(first);
 }
+// src/lib/email-junk.ts
+function isPlaceholderEmail(raw) {
+	const e = raw.trim().toLowerCase();
+	const at = e.lastIndexOf("@");
+	if (at <= 0 || at === e.length - 1) return true;
+	const local = e.slice(0, at);
+	const domain = e.slice(at + 1).replace(/\.+$/, "");
+	const tld = domain.split(".").pop() ?? "";
+	if (!/^[a-z]{2,24}$/.test(tld) || NOT_A_TLD.has(tld)) return true;
+	if (/@\d+x\./.test(e)) return true;
+	if (PLACEHOLDER_DOMAIN.test(domain)) return true;
+	if (PLACEHOLDER_LOCAL.test(local)) return true;
+	if (/^(?:votre|your|nom|prenom|firstname|lastname)[._-]/.test(local)) return true;
+	return false;
+}
+var EMAIL_IN_TEXT_RE, PLACEHOLDER_DOMAIN, PLACEHOLDER_LOCAL, NOT_A_TLD;
+var init_email_junk = __esmMin((() => {
+	EMAIL_IN_TEXT_RE = /(?<![\p{L}\p{N}._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}/gu;
+	PLACEHOLDER_DOMAIN = /^(?:e-?mail|courriel|example|exemple|domain|domaine|yourdomain|your-domain|votredomaine|votre-domaine|votresite|monsite|mysite|yoursite|website|siteweb|company|compagnie|entreprise|placeholder|test|sample|email-address|adresse)\.[a-z.]+$/;
+	PLACEHOLDER_LOCAL = /^(?:jean\.?dupont|jdupont|john\.?doe|jane\.?doe|johndoe|janedoe|john\.?smith|first\.?last|firstname(?:\.?lastname)?|lastname|prenom(?:\.?nom)?|nom(?:\.?prenom)?|votre(?:\.?nom|\.?courriel|\.?email|adresse|nom|courriel|email)?|your(?:\.?name|\.?email|name|email)?|nom|name|user(?:name)?|utilisateur|test|testing|sample|exemple|example|someone|quelquun|xxx+|abc|demo|dummy)$/;
+	NOT_A_TLD = /* @__PURE__ */ new Set([
+		"type",
+		"png",
+		"jpg",
+		"jpeg",
+		"gif",
+		"svg",
+		"webp",
+		"avif",
+		"bmp",
+		"ico",
+		"css",
+		"js",
+		"mjs",
+		"json",
+		"map",
+		"html",
+		"htm",
+		"php",
+		"asp",
+		"aspx",
+		"jsp",
+		"xml",
+		"pdf",
+		"woff",
+		"woff2",
+		"ttf",
+		"eot",
+		"mp4",
+		"webm",
+		"mov",
+		"min",
+		"value",
+		"length",
+		"prototype",
+		"name",
+		"src",
+		"href"
+	]);
+}));
 // src/lib/domain-guard.ts
 /** True when the domain is an educational institution (.edu, college, cegep, university, etc.). */
 function isEducationalDomain(d) {
@@ -22284,7 +22344,7 @@ function cleanDomain(raw) {
 	const host = s.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)*?\.(?:edu\.ca|qc\.ca|ca|com|net|org|edu|info|biz|io|co|fr|us|gov|quebec))(?:[a-z]+)?$/)?.[1] ?? null;
 	return host && /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) ? host : null;
 }
-function nameTokens$1(name) {
+function nameTokens(name) {
 	return name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 3 && !STOP.has(t) && !/^\d+$/.test(t));
 }
 /**
@@ -22297,20 +22357,20 @@ function emailMatchesCompany(email, companyName) {
 	const local = (email.split("@")[0]?.toLowerCase() ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 	if (!local) return false;
 	const cleanedLocal = local.replace(/^(info|contact|admin|ventes|sales|service|direction|accueil|bureau|reception)[._-]?/, "").replace(/\d+$/, "");
-	const toks = nameTokens$1(companyName);
+	const toks = nameTokens(companyName);
 	if (!toks.length) return false;
 	for (const t of toks) if (t.length >= 3) {
 		if (cleanedLocal.includes(t) || local.includes(t)) return true;
 		if (cleanedLocal.length >= 4 && t.includes(cleanedLocal)) return true;
 	}
 	const combined = toks.join("");
-	if (combined.length >= 4 && (local.includes(combined) || combined.includes(cleanedLocal))) return true;
+	if (combined.length >= 4 && (local.includes(combined) || cleanedLocal.length >= 4 && combined.includes(cleanedLocal))) return true;
 	return false;
 }
 /** True when the site's name shares a word (or the initials) with the company name. */
 function domainResemblesName(domain, companyName) {
 	const base = domain.split(".")[0].replace(/-/g, "");
-	const toks = nameTokens$1(companyName);
+	const toks = nameTokens(companyName);
 	if (toks.some((t) => base.includes(t) || base.length >= 4 && t.includes(base))) return true;
 	const initials = toks.map((t) => t[0]).join("");
 	return initials.length >= 2 && base.startsWith(initials);
@@ -22664,7 +22724,8 @@ async function workerOsint(input, parentSignal) {
 		const ctrl = new AbortController();
 		const abort = () => ctrl.abort();
 		parentSignal?.addEventListener("abort", abort, { once: true });
-		const timer = setTimeout(() => ctrl.abort(), 2e5);
+		const budgetMs = typeof input.time_budget_s === "number" ? (input.time_budget_s + 25) * 1e3 : 2e5;
+		const timer = setTimeout(() => ctrl.abort(), Math.min(2e5, budgetMs));
 		const res = await fetch(`${base.replace(/\/$/, "")}/osint`, {
 			method: "POST",
 			headers: {
@@ -22696,6 +22757,7 @@ async function workerOsint(input, parentSignal) {
 		const DUMMY_DOMAINS = /^(?:example\.(?:com|ca)|exemple\.(?:com|ca)|domaine\.(?:com|ca)|domain\.(?:com|ca)|placeholder\.com|test\.com|securityeye\.com|security\.com)$/i;
 		const sanitizeEmailList = (list) => list.filter((e) => typeof e === "string" && Boolean(e.trim())).map((e) => e.trim().toLowerCase()).filter((e) => {
 			if (DUMMY_EMAIL_PATTERNS.test(e)) return false;
+			if (isPlaceholderEmail(e)) return false;
 			if (/^(?:site-firewall|firewall|abuse|postmaster|hostmaster|mailer-daemon|dmca)@/.test(e)) return false;
 			const at = e.split("@");
 			if (at.length !== 2) return false;
@@ -22930,7 +22992,7 @@ async function webSearch(query) {
 	};
 }
 function collectEmails(text, domainHint, companyName) {
-	return Array.from(new Set((text.match(EMAIL_RE) ?? []).map((e) => e.toLowerCase()))).filter((e) => !/\.(png|jpg|jpeg|gif|svg|webp|css|js)$/.test(e)).filter((e) => {
+	return Array.from(new Set((text.match(EMAIL_IN_TEXT_RE) ?? []).map((e) => e.toLowerCase()))).filter((e) => !/\.(png|jpg|jpeg|gif|svg|webp|css|js)$/.test(e)).filter((e) => !isPlaceholderEmail(e)).filter((e) => {
 		const at = e.split("@");
 		const local = at[0]?.trim();
 		const domain = cleanDomain(at[1]) || at[1]?.trim().toLowerCase();
@@ -23163,7 +23225,36 @@ function emailPatterns(personName, domain) {
 		`${first}${last}@${domain}`
 	];
 }
-async function probeDomainGuess(token) {
+/** Something on the page that only this company has: its phone, postal code or city. */
+function pageShowsCompany(html, anchor) {
+	const text = stripHtml(html).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+	const title = (/<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+	const companyName = (anchor.name ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+	const townRe = /\b(?:township of|municipalite (?:de|d'|du)|ville de|city of|town of|canton de)\b/;
+	if (townRe.test(title) && !townRe.test(companyName)) return false;
+	if (/suspected phishing|deceptive site ahead/.test(text)) return false;
+	const nameWords = (anchor.name ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+	if (nameWords.length && !nameWords.some((w) => text.includes(w))) return false;
+	const digits = text.replace(/\D/g, "");
+	const phone = (anchor.phone ?? "").replace(/\D/g, "").slice(-10);
+	const postal = (anchor.postal ?? "").replace(/\s+/g, "").toLowerCase();
+	const cityWords = (anchor.city ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().split(/[^a-z]+/).filter((w) => w.length >= 4 && w !== "saint" && w !== "sainte" && w !== "quebec");
+	let checked = false;
+	if (phone.length === 10) {
+		checked = true;
+		if (digits.includes(phone) || digits.includes(phone.slice(3))) return true;
+	}
+	if (/^[a-z]\d[a-z]\d[a-z]\d$/.test(postal)) {
+		checked = true;
+		if (text.replace(/\s+/g, "").includes(postal)) return true;
+	}
+	if (cityWords.length) {
+		checked = true;
+		if (cityWords.some((w) => new RegExp(`\\b${w}\\b`).test(text))) return true;
+	}
+	return !checked;
+}
+async function probeDomainGuess(token, anchor = {}, skip = /* @__PURE__ */ new Set()) {
 	if (token.length < 4) return null;
 	for (const tld of [
 		".com",
@@ -23172,12 +23263,17 @@ async function probeDomainGuess(token) {
 		".net"
 	]) {
 		const host = `${token}${tld}`;
+		if (skip.has(host)) continue;
 		try {
-			if ((await fetch(`https://${host}`, {
-				method: "HEAD",
-				signal: AbortSignal.timeout(2500),
+			const res = await fetch(`https://${host}`, {
+				signal: AbortSignal.timeout(4e3),
 				headers: { "user-agent": UA }
-			})).ok) return host;
+			});
+			if (!res.ok) continue;
+			const landed = hostOf(res.url) ?? host;
+			if (landed !== host && !landed.endsWith(`.${host}`) && !landed.includes(token.slice(0, 5))) continue;
+			const html = await res.text().catch(() => "");
+			if (html && pageShowsCompany(html.slice(0, 4e5), anchor)) return host;
 		} catch {}
 	}
 	return null;
@@ -23337,7 +23433,9 @@ async function gatherEvidence(company, options = {}) {
 		institutional_fallback: options.institutionalFallback === true,
 		contact_name: company.known_contact?.name ?? null,
 		contact_title: company.known_contact?.title ?? null,
+		contact_phone: company.known_contact?.phone ?? null,
 		domain: company.known_contact?.website ?? null,
+		...options.deadlineAt ? { time_budget_s: Math.max(30, Math.round((options.deadlineAt - Date.now()) / 1e3) - 70) } : {},
 		sources: {
 			linkedin: opt.linkedin !== false,
 			facebook: opt.facebook !== false,
@@ -23504,7 +23602,17 @@ async function gatherEvidence(company, options = {}) {
 		} else if (!domain) trail.push(`worker domain rejected (company/region mismatch): ${workerDomain}`);
 	}
 	if (!domain && opt.domainGuess) {
-		const guessed = await probeDomainGuess(token);
+		const workerSkipped = /* @__PURE__ */ new Set();
+		for (const line of tool?.fullLog ?? []) {
+			const m = /Guessed domain (\S+) skipped/.exec(line);
+			if (m) workerSkipped.add(m[1].toLowerCase());
+		}
+		const guessed = await probeDomainGuess(token, {
+			phone: company.known_contact?.phone ?? null,
+			postal: company.postal_code ?? null,
+			city: company.city,
+			name: company.clean_name
+		}, workerSkipped);
 		if (guessed) {
 			domain = guessed;
 			candidate = `https://${guessed}`;
@@ -23735,7 +23843,7 @@ async function reverseLookup(value, kind, company, signal) {
 * Follow-up scrape of a website the AI proposed: reads the home + contact pages
 * and returns only emails on that domain, phones and an address found there.
 */
-async function scrapeProposedSite(domain, postalHint, signal) {
+async function scrapeProposedSite(domain, postalHint, signal, anchor) {
 	const d = domain.toLowerCase().replace(/^www\./, "");
 	const urls = [
 		`https://${d}`,
@@ -23751,6 +23859,12 @@ async function scrapeProposedSite(domain, postalHint, signal) {
 		phones: [],
 		address: null
 	};
+	if (anchor && !pageShowsCompany(pages.filter(Boolean).join("\n"), anchor)) return {
+		pages: 0,
+		emails: [],
+		phones: [],
+		address: null
+	};
 	return {
 		pages: pages.filter(Boolean).length,
 		emails: collectEmails(text, d).filter((e) => e.endsWith(`@${d}`) || e.endsWith(`.${d}`)).slice(0, 5),
@@ -23758,8 +23872,9 @@ async function scrapeProposedSite(domain, postalHint, signal) {
 		address: extractAddress(text, postalHint)
 	};
 }
-var UA, BAD_DOMAINS, EMAIL_RE, PHONE_RE, VALID_CANADIAN_AREA_CODES, TITLE_WORDS, DISSOLVED_RE, INACTIVE_RE, ACTIVE_RE, EMPTY_DISSOLUTION_RE, STATUS_LABEL_RE, runtimeWorker, STATIC_ASSET_EXT, SEARCH_ENGINE_HOSTS, FOREIGN_TLDS, CANADA_MARKER, FOREIGN_LOCATION_MARKER, NON_NAME_WORDS, CONTACT_HINT, REGISTRY_HOSTS, CA_ADDRESS_RE;
+var UA, BAD_DOMAINS, PHONE_RE, VALID_CANADIAN_AREA_CODES, TITLE_WORDS, DISSOLVED_RE, INACTIVE_RE, ACTIVE_RE, EMPTY_DISSOLUTION_RE, STATUS_LABEL_RE, runtimeWorker, STATIC_ASSET_EXT, SEARCH_ENGINE_HOSTS, FOREIGN_TLDS, CANADA_MARKER, FOREIGN_LOCATION_MARKER, NON_NAME_WORDS, CONTACT_HINT, REGISTRY_HOSTS, CA_ADDRESS_RE;
 var init_osint_server = __esmMin((() => {
+	init_email_junk();
 	init_domain_guard();
 	UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
 	BAD_DOMAINS = [
@@ -23852,7 +23967,6 @@ var init_osint_server = __esmMin((() => {
 		"goldbook.ca",
 		"411.ca"
 	];
-	EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 	PHONE_RE = /(?:\+?1[\s.-]?)?\(?([2-9]\d{2})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})/g;
 	VALID_CANADIAN_AREA_CODES = /* @__PURE__ */ new Set([
 		"418",
@@ -24235,9 +24349,96 @@ var init_osint_server = __esmMin((() => {
 	];
 	CA_ADDRESS_RE = /\d{1,6}[\w-]*\s+[^,;|<>\n]{3,60},\s*[^,;|<>\n]{2,40}(?:,\s*(?:QC|Qu[ée]bec)[^,;|<>\n]{0,20})?,?\s*[A-Z]\d[A-Z]\s?\d[A-Z]\d/gi;
 }));
-// src/lib/enrich.server.ts
+// src/lib/parallel.ts
 init_osint_server();
+function normUrl(u) {
+	return typeof u === "string" ? u.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "") : "";
+}
+/**
+* Whether a runner takes this user's batches.
+* - A runner started for one user (RUNNER_USER_ID / RUNNER_USER_EMAIL) serves only that user.
+* - A runner started without a user serves everyone who has NOT saved their own worker
+*   URL in Settings, plus anyone whose saved URL is this runner's own ngrok address.
+*   Someone who runs start.py with their own ngrok key and pastes that URL in Settings
+*   therefore keeps using their own worker. A runner without an ngrok address serves
+*   everyone, as before.
+*/
+function runnerServesUser(runner, userId, userWorkerUrl) {
+	if (runner.user_id) return runner.user_id === userId;
+	const mine = normUrl(userWorkerUrl);
+	const its = normUrl(runner.meta?.public_url);
+	if (!mine || !its) return true;
+	return mine === its;
+}
+var AI_ANSWER_FORMAT = `Answer with STRICT JSON only: {"domain":string|null,"website":string|null,"executive_name":string|null,"title":string|null,"email":string|null,"phone":string|null,"address":string|null,"source":string,"people":[{"name":string,"title":string,"email":string|null,"phone":string|null}]}`;
+/** Full system message: the user's (or the built-in) instructions + the fixed answer format. */
+function buildSystemPrompt(custom) {
+	return `${(typeof custom === "string" ? custom.replace(/\u0000/g, "").trim().slice(0, 8e3) : "") || "You are an OSINT B2B contact researcher for Quebec (Canada) companies.\nYour job: independently find this company's accurate details from everything you can reach\nor recall. You may also be shown what an OSINT scraper already found — treat it only as a\nreference to compare against; return your own values when they are more accurate.\nYou are asked about a real, registered Quebec business. Recall everything you actually know\nabout it from public sources: its own website, Pages Jaunes / Yellow Pages / Canada411,\nZone Réno, RBQ / CMEQ / VériBât licence pages, the Registraire des entreprises (NEQ),\nLinkedIn, Facebook and local directories.\nReturn: the official web domain, the company's public street address, its main phone number,\na business email address, and a senior person (owner, president, CEO, general manager) with\ntheir title, when you know them.\nRules:\n- Report facts you actually recall for THIS exact company in this exact city. Do not fabricate.\n- NEVER construct, guess or derive an email address (no first.last@domain, no info@domain\n  \"because the domain exists\"). Only return an email you have actually seen published for this\n  company; otherwise return null. Addresses that cannot be found on a public page are discarded.\n- A generic company mailbox (info@, contact@, ventes@ on the company's OWN domain) is a good\n  answer only when you have seen it published and no named mailbox is public — say so in \"source\".\n- Phone: Canadian format, e.g. 514-371-9485. Address: full street, city, province, postal code.\n- Never return a mailbox, domain or phone belonging to a marketplace, hosting provider,\n  directory or unrelated business (amazon.com, google.com, wix, shopify, godaddy…).\n- Return null only for the fields you genuinely do not know; still fill the ones you do.\n- \"source\" must describe where each value comes from (e.g. \"company website + CMEQ licence page\")."}\n${AI_ANSWER_FORMAT}`;
+}
+// src/lib/person-match.ts
+/**
+* Does the mailbox belong to this person? jprovencher@, jean.provencher@, provencher@,
+* jean@ match Jean Provencher; r.provencher@ and ju.provencher@ do not (other first name).
+*/
+function localMatchesPerson(localPart, personName) {
+	const parts = personName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/[^a-z]+/).filter(Boolean);
+	if (!parts.length) return false;
+	const first = parts.length >= 2 ? parts[0] : "";
+	const surnames = (parts.length >= 2 ? parts.slice(1) : parts).filter((t) => t.length >= 3);
+	const flat = localPart.toLowerCase().replace(/[^a-z]/g, "");
+	if (!flat) return false;
+	for (const last of surnames) {
+		const at = flat.indexOf(last);
+		if (at < 0) continue;
+		const rest = flat.slice(0, at) + flat.slice(at + last.length);
+		if (!rest) return true;
+		if (!first) return rest.length <= 1;
+		if (rest === first || rest === first[0] || rest.length >= 2 && first.startsWith(rest) && rest.length >= 3) return true;
+		if (rest.length >= first.length && rest.startsWith(first)) return true;
+		if (rest.length === 2 && rest[0] === first[0] && parts.length >= 3 && rest[1] === parts[1][0]) return true;
+		return false;
+	}
+	if (first.length >= 3 && (flat === first || flat.length === first.length + 1 && flat.startsWith(first))) return true;
+	return false;
+}
+// src/lib/db-text.ts
+var BAD_CHARS = /\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function cleanDbText(s) {
+	return s.replace(BAD_CHARS, "");
+}
+/** Copy of a value with every string (and object key) cleaned for the database. */
+function cleanForDb(value, depth = 0) {
+	if (typeof value === "string") return cleanDbText(value);
+	if (value === null || typeof value !== "object" || depth > 40) return value;
+	if (Array.isArray(value)) return value.map((v) => cleanForDb(v, depth + 1));
+	if (value instanceof Date) return value;
+	const out = {};
+	for (const [k, v] of Object.entries(value)) out[cleanDbText(k)] = cleanForDb(v, depth + 1);
+	return out;
+}
+/**
+* Batches with at least this many rows store compact details in the database
+* (the dedicated runner still keeps every full line in its local backups/ folder).
+* Smaller batches keep everything, as before.
+*/
+var COMPACT_STORAGE_ROWS = 1e3;
+function isLargeBatch(job) {
+	return Number(job?.total_rows ?? 0) >= COMPACT_STORAGE_ROWS;
+}
+/** Longest log line stored for a large batch. */
+var COMPACT_LINE_CHARS = 600;
+/**
+* The database copy of a log line for a large batch: raw-HTML source lines are
+* left out (they are ~75 % of all log text; the record keeps its source list) and
+* long lines are shortened. null = do not store this line.
+*/
+function compactLogLine(message) {
+	if (/\[RAW (?:SOURCE|EXECUTION)\]/.test(message)) return null;
+	return message.length > COMPACT_LINE_CHARS ? `${message.slice(0, 599)}…` : message;
+}
+// src/lib/enrich.server.ts
 init_domain_guard();
+init_email_junk();
 var DEFAULT_BATCH_SIZE = 2;
 /** DNS-over-HTTPS MX lookup with Cloudflare + Google DNS dual-provider resilience and retry. */
 async function hasMx(domain, signal) {
@@ -24362,30 +24563,7 @@ var BlockedError = class extends Error {
 		this.status = status;
 	}
 };
-var SYSTEM_PROMPT = `You are an OSINT B2B contact researcher for Quebec (Canada) companies.
-Your job: independently find this company's accurate details from everything you can reach
-or recall. You may also be shown what an OSINT scraper already found — treat it only as a
-reference to compare against; return your own values when they are more accurate.
-You are asked about a real, registered Quebec business. Recall everything you actually know
-about it from public sources: its own website, Pages Jaunes / Yellow Pages / Canada411,
-Zone Réno, RBQ / CMEQ / VériBât licence pages, the Registraire des entreprises (NEQ),
-LinkedIn, Facebook and local directories.
-Return: the official web domain, the company's public street address, its main phone number,
-a business email address, and a senior person (owner, president, CEO, general manager) with
-their title, when you know them.
-Rules:
-- Report facts you actually recall for THIS exact company in this exact city. Do not fabricate.
-- NEVER construct, guess or derive an email address (no first.last@domain, no info@domain
-  "because the domain exists"). Only return an email you have actually seen published for this
-  company; otherwise return null. Addresses that cannot be found on a public page are discarded.
-- A generic company mailbox (info@, contact@, ventes@ on the company's OWN domain) is a good
-  answer only when you have seen it published and no named mailbox is public — say so in "source".
-- Phone: Canadian format, e.g. 514-371-9485. Address: full street, city, province, postal code.
-- Never return a mailbox, domain or phone belonging to a marketplace, hosting provider,
-  directory or unrelated business (amazon.com, google.com, wix, shopify, godaddy…).
-- Return null only for the fields you genuinely do not know; still fill the ones you do.
-- "source" must describe where each value comes from (e.g. "company website + CMEQ licence page").
-Answer with STRICT JSON only: {"domain":string|null,"website":string|null,"executive_name":string|null,"title":string|null,"email":string|null,"phone":string|null,"address":string|null,"source":string,"people":[{"name":string,"title":string,"email":string|null,"phone":string|null}]}`;
+var SYSTEM_PROMPT = buildSystemPrompt(null);
 /** Cache of "requested Gemini model -> model that actually exists on this key". */
 var geminiModelFix = /* @__PURE__ */ new Map();
 /** Ask Google AI Studio which models this key can use, and pick the closest match. */
@@ -24410,14 +24588,14 @@ async function resolveGeminiModel(key, requested, signal) {
 		return null;
 	}
 }
-async function callModel(model, keys, prompt, signal) {
+async function callModel(model, keys, prompt, signal, systemPrompt = SYSTEM_PROMPT) {
 	const cfg = resolveProvider(model, keys);
 	const isAnthropic = cfg.url.includes("anthropic.com");
 	const isGoogleDirect = cfg.url.includes("generativelanguage.googleapis.com");
 	const buildBody = (modelId) => isAnthropic ? {
 		model: modelId,
 		max_tokens: 400,
-		system: SYSTEM_PROMPT,
+		system: systemPrompt,
 		messages: [{
 			role: "user",
 			content: prompt
@@ -24427,7 +24605,7 @@ async function callModel(model, keys, prompt, signal) {
 		...modelId.startsWith("gpt-5.6") ? { reasoning_effort: "none" } : {},
 		messages: [{
 			role: "system",
-			content: SYSTEM_PROMPT
+			content: systemPrompt
 		}, {
 			role: "user",
 			content: prompt
@@ -24535,9 +24713,6 @@ function isVendorDomain(domain) {
 	if (isFreeMailDomain(d) || isEducationalDomain(d)) return false;
 	return isBlockedSite(d) || VENDOR_DOMAINS.test(d);
 }
-function nameTokens(name) {
-	return name.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/[^a-z]+/).filter((t) => t.length >= 3);
-}
 /**
 * Multi-signal verification. An address is only "Verified" when the mail
 * domain really accepts mail AND the address is corroborated by independent
@@ -24608,7 +24783,9 @@ async function assessEmail(email, ctx, signal) {
 	signals["on_company_domain"] = onCompanyDomain;
 	if (onCompanyDomain) reasons.push("Address is on the company's own web domain");
 	if (isEdu) reasons.push("Institutional / educational domain (.edu, university, college, school)");
-	const companyMatch = Boolean(ctx.companyName && emailMatchesCompany(email, ctx.companyName));
+	const offDomain = Boolean(ctx.companyDomain && !onCompanyDomain && !freemail && !isEdu);
+	signals["off_domain"] = offDomain;
+	const companyMatch = Boolean(ctx.companyName && emailMatchesCompany(email, ctx.companyName) && (!offDomain || domainResemblesName(domain, ctx.companyName)));
 	signals["company_match"] = companyMatch;
 	if (companyMatch) reasons.push(`Mailbox explicitly matches company name (${ctx.companyName})`);
 	else if (freemail) reasons.push("Free consumer mailbox — ownership cannot be proven by domain");
@@ -24616,21 +24793,19 @@ async function assessEmail(email, ctx, signal) {
 	signals["source_mentions"] = mentions;
 	if (mentions > 0) reasons.push(`Published on ${mentions} scraped page${mentions > 1 ? "s" : ""}`);
 	let nameMatch = false;
-	if (ctx.personName) {
-		const tokens = nameTokens(ctx.personName);
-		const flat = local.replace(/[^a-z]/g, "");
-		nameMatch = tokens.some((t) => flat.includes(t));
-		const initialsMatch = tokens.length >= 2 && flat.startsWith(tokens[0][0]) && flat.includes(tokens[1]);
-		nameMatch = nameMatch || initialsMatch;
-	}
+	if (ctx.personName) nameMatch = localMatchesPerson(local, ctx.personName);
 	signals["name_match"] = nameMatch;
 	if (nameMatch) reasons.push(`Local part matches executive (${ctx.personName})`);
 	const email_type = nameMatch || ctx.origin === "pattern" ? "executive" : companyMatch || role || onCompanyDomain || isEdu ? "company" : freemail ? "personal" : "unknown";
 	const hasExecutive = Boolean(nameMatch || ctx.personName && ctx.personName.trim().length >= 3 || ctx.origin === "pattern");
 	let confidence;
 	let status;
-	if (hasExecutive) {
-		if (mentions >= 2 && (nameMatch || mentions >= 2)) {
+	if (offDomain && !companyMatch) {
+		confidence = nameMatch ? 3 : 2;
+		status = nameMatch ? "MX Verified" : "Unverified";
+		reasons.push(`Address is on ${domain}, not on the company's site (${ctx.companyDomain}) — not proven to be the company's mailbox`);
+	} else if (hasExecutive) {
+		if (mentions >= 2 && nameMatch) {
 			confidence = 5;
 			status = "Verified";
 			reasons.push("Executive name, title/role, and email corroborated across at least 2 independent public sources (Eligible for outreach review)");
@@ -24805,7 +24980,7 @@ function emailMatchesPerson(email, person) {
 	const parts = person.name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().split(/\s+/).map((x) => x.replace(/[^a-z]/g, "")).filter((x) => x.length >= 2);
 	if (parts.length === 0) return false;
 	const lastName = parts[parts.length - 1];
-	if (lastName.length >= 3 && bare.includes(lastName)) return true;
+	if (lastName.length >= 3 && bare.includes(lastName)) return localMatchesPerson(local, person.name);
 	const firstName = parts[0];
 	if (bare === `${firstName}${lastName}` || bare === `${firstName[0]}${lastName}` || bare === `${lastName}${firstName[0]}`) return true;
 	return false;
@@ -24955,10 +25130,11 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 			address: inputAddress ?? void 0,
 			activity: inputActivity ?? void 0,
 			trade_names: inputTradeNames,
-			known_contact: known.name || known.website ? {
+			known_contact: known.name || known.website || known.phone ? {
 				name: known.name,
 				title: known.title,
-				website: known.website
+				website: known.website,
+				phone: known.phone
 			} : void 0
 		}, {
 			registry: targets.registry,
@@ -24969,6 +25145,7 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 			deepCrawl: targets.deepCrawl,
 			patternEmails: false,
 			institutionalFallback: targets.institutionalFallback === true,
+			deadlineAt: targets.deadlineAt,
 			keywords: targets.keywords,
 			region: targets.region,
 			countryLock: targets.countryLock,
@@ -24994,7 +25171,9 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 	}
 	if (known.phone && targets.phone !== false) {
 		const digits = known.phone.replace(/\D/g, "").slice(-10);
-		if (!evidence.phones.some((p) => p.replace(/\D/g, "").endsWith(digits))) evidence.phones.push(known.phone);
+		const same = evidence.phones.findIndex((p) => p.replace(/\D/g, "").endsWith(digits));
+		const filePhone = same >= 0 ? evidence.phones[same] : known.phone;
+		evidence.phones = [filePhone, ...evidence.phones.filter((_, i) => i !== same)];
 	}
 	if (known.website && !evidence.domain) evidence.domain = known.website;
 	if (!targets.skipOsint) await onStep(`OSINT done · ${evidence.pagesScraped} pages · domain ${evidence.domain ?? "not found"} · ${evidence.emails.length} email(s) · ${evidence.phones.length} phone(s) · ${evidence.people.length} people`, evidence.pagesScraped ? "info" : "warn");
@@ -25028,7 +25207,10 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 		references,
 		source_score: sourceScore,
 		source_score_label: scoreLabel(sourceScore),
-		extracted_sources: evidence.rawExecutionSources?.slice(0, 10),
+		extracted_sources: evidence.rawExecutionSources?.slice(0, 8).map((s) => s && typeof s === "object" && typeof s.html_preview === "string" ? {
+			...s,
+			html_preview: s.html_preview.slice(0, 300)
+		} : s),
 		socials: evidence.socials
 	};
 	if (references.length) await onStep(`Source trust ${sourceScore}/100 (${scoreLabel(sourceScore)}) from ${references.length} reference(s): ${references.slice(0, 4).map((r) => `${r.host} ${r.score}`).join(", ")}`, sourceScore >= 70 ? "success" : "info");
@@ -25045,7 +25227,7 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 	const DUMMY_EMAIL_PATTERNS = /^(?:name|user|email|yourname|sample|test|dummy|username|someone|first\.last|firstname\.lastname|john\.doe|johndoe|nom|prenom|utilisateur|courriel)@/i;
 	const DUMMY_DOMAINS = /^(?:example\.(?:com|ca)|exemple\.(?:com|ca)|domaine\.(?:com|ca)|domain\.(?:com|ca)|placeholder\.com|test\.com|securityeye\.com|security\.com)$/i;
 	const scrapedEmails = evidence.emails.filter((e) => {
-		if (DUMMY_EMAIL_PATTERNS.test(e)) return false;
+		if (DUMMY_EMAIL_PATTERNS.test(e) || isPlaceholderEmail(e)) return false;
 		if (/^(?:site-firewall|firewall|abuse|postmaster|hostmaster|mailer-daemon|dmca)@/i.test(e)) return false;
 		const at = e.split("@");
 		if (at.length !== 2) return false;
@@ -25298,8 +25480,8 @@ OSINT one, return yours; if OSINT's is correct, return it; if neither is reliabl
 Accuracy over completeness — never guess or return a value tied to another business, hosting
 provider, marketplace or cookie tool. Name the website even if unsure of the email.
 Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
-	await onStep(`No corroborated email from OSINT — asking AI (${model}) on the scraped evidence`, "warn");
-	const ai = await callModel(model, keys, prompt, signal);
+	await onStep(`No corroborated email from OSINT — asking AI (${model}) on the scraped evidence` + (targets.aiPrompt ? ` · your prompt "${targets.aiPromptName ?? "custom"}"` : ""), "warn");
+	const ai = await callModel(model, keys, prompt, signal, buildSystemPrompt(targets.aiPrompt));
 	const aiText = (field) => {
 		const v = ai[field];
 		return typeof v === "string" && v.trim() ? v.trim() : null;
@@ -25333,8 +25515,13 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
 	let siteFound = null;
 	if (aiDomain && !isVendorDomain(aiDomain) && aiDomain !== evidence.domain) {
 		const { scrapeProposedSite } = await Promise.resolve().then(() => (init_osint_server(), osint_server_exports));
-		siteFound = await scrapeProposedSite(aiDomain, row.postal_code ?? null, signal).catch(() => null);
-		await onStep(siteFound?.pages ? `Read AI-suggested site ${aiDomain}: ${siteFound.emails.length} email(s), ${siteFound.phones.length} phone(s)${siteFound.address ? ", address" : ""}` : `AI-suggested site ${aiDomain} could not be opened`, siteFound?.pages ? "info" : "warn");
+		siteFound = await scrapeProposedSite(aiDomain, row.postal_code ?? null, signal, {
+			phone: known.phone,
+			postal: row.postal_code ?? null,
+			city: row.city,
+			name: clean
+		}).catch(() => null);
+		await onStep(siteFound?.pages ? `Read AI-suggested site ${aiDomain}: ${siteFound.emails.length} email(s), ${siteFound.phones.length} phone(s)${siteFound.address ? ", address" : ""}` : `AI-suggested site ${aiDomain} could not be opened or does not show this company (name, phone, postal code or city)`, siteFound?.pages ? "info" : "warn");
 		if (siteFound?.emails.length && (!aiEmail || !siteFound.emails.includes(aiEmail))) aiEmail = siteFound.emails[0];
 	}
 	const siteConfirmsAi = Boolean(siteFound?.pages);
@@ -25342,7 +25529,7 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
 	/** True when the address exists only because the AI said so (no page publishes it). */
 	const aiOnly = Boolean(email && email === aiEmail && email !== scrapedEmail && !siteFound?.emails.includes(email) && !isPublished(email));
 	let aiEmailDiscarded = false;
-	const companyDomain = evidence.domain || (isVendorDomain(aiDomain) || !(siteConfirmsAi || aiDomain) ? null : aiDomain);
+	const companyDomain = evidence.domain || (isVendorDomain(aiDomain) || !siteConfirmsAi ? null : aiDomain);
 	let domain = companyDomain || (email?.includes("@") ? email.split("@")[1] : null);
 	let verification = "Unverified";
 	let confidence = 0;
@@ -25473,7 +25660,7 @@ async function log(db, jobId, userId, message, level = "info") {
 	await writeWithRetry(() => db.from("job_logs").insert({
 		job_id: jobId,
 		user_id: userId,
-		message,
+		message: cleanDbText(message),
 		level
 	}), 3);
 }
@@ -25485,9 +25672,13 @@ async function log(db, jobId, userId, message, level = "info") {
 async function processClaimedRow(ctx, row) {
 	const { db, job, keys, rowTimeoutSeconds } = ctx;
 	const jobId = job.id;
+	const largeBatch = isLargeBatch(job);
 	const emit = async (message, level = "info") => {
 		if (ctx.writeLog) await ctx.writeLog(message, level);
-		else await log(db, jobId, job.user_id, message, level);
+		else {
+			const stored = largeBatch ? compactLogLine(message) : message;
+			if (stored !== null) await log(db, jobId, job.user_id, stored, level);
+		}
 	};
 	const label = `[${row.row_index + 1}] ${cleanCompanyName(row.company_name)}`;
 	let lastBeat = 0;
@@ -25512,7 +25703,10 @@ async function processClaimedRow(ctx, row) {
 				reject(/* @__PURE__ */ new Error(`Company deadline exceeded after ${rowTimeoutSeconds}s`));
 			}, rowTimeoutSeconds * 1e3);
 		});
-		const result = await Promise.race([enrichCompany(row, job.model, keys, job.targets ?? {}, step, abortController.signal), timeout]);
+		const result = await Promise.race([enrichCompany(row, job.model, keys, {
+			...job.targets ?? {},
+			deadlineAt: Date.now() + rowTimeoutSeconds * 1e3
+		}, step, abortController.signal), timeout]);
 		const institutionalOn = job.targets?.institutionalFallback === true;
 		if (result.executive_name && isInstitutionalName(result.executive_name) && !institutionalOn) {
 			await step(`Removed placeholder contact "${result.executive_name}" (institutional fallback is off for this batch)`);
@@ -25626,7 +25820,16 @@ async function processClaimedRow(ctx, row) {
 				result.phone = null;
 			}
 		}
-		const { error: saveError } = await writeWithRetry(() => db.from("contacts").insert({
+		if (!result.email && result.verification_status === "Invalid") result.verification_status = "Unverified";
+		if (!result.email && !result.domain && result.confidence > 0) {
+			result.verification_details = {
+				...result.verification_details ?? {},
+				score_before_domain_dropped: result.confidence
+			};
+			result.confidence = 0;
+		}
+		if (largeBatch && result.source && result.source.length > 1500) result.source = `${result.source.slice(0, 1499)}…`;
+		const contactRow = cleanForDb({
 			user_id: job.user_id,
 			job_id: jobId,
 			neq: row.neq,
@@ -25649,7 +25852,16 @@ async function processClaimedRow(ctx, row) {
 			company_status: result.company_status,
 			email_type: result.email_type,
 			verification_details: result.verification_details
-		}));
+		});
+		let { error: saveError } = await writeWithRetry(() => db.from("contacts").insert(contactRow));
+		if (saveError && /unicode|escape sequence|invalid byte|character/i.test(String(saveError.message ?? saveError))) {
+			await step(`Database refused part of the details (${saveError.message ?? saveError}) — saving the record without them`, "warn");
+			({error: saveError} = await writeWithRetry(() => db.from("contacts").insert({
+				...contactRow,
+				source: (contactRow.source ?? "").slice(0, 500),
+				verification_details: { reasons: result.verification_details?.reasons ?? [] }
+			})));
+		}
 		if (saveError) throw new Error(`Database could not save this record: ${saveError.message ?? String(saveError)}`);
 		const perCompanyRaw = Number(job.targets?.contactsPerCompany);
 		const contactsPerCompany = Number.isFinite(perCompanyRaw) && perCompanyRaw >= 1 ? Math.floor(perCompanyRaw) : 10;
@@ -25683,7 +25895,7 @@ async function processClaimedRow(ctx, row) {
 					}
 				}
 				if (exec.email) seenEmailsForThisCompany.add(exec.email.toLowerCase());
-				const { error: execSaveError } = await writeWithRetry(() => db.from("contacts").insert({
+				const { error: execSaveError } = await writeWithRetry(() => db.from("contacts").insert(cleanForDb({
 					user_id: job.user_id,
 					job_id: jobId,
 					neq: row.neq,
@@ -25710,7 +25922,7 @@ async function processClaimedRow(ctx, row) {
 						role_type: "leadership_team",
 						primary_executive: result.executive_name
 					}
-				}));
+				})));
 				if (execSaveError) {
 					await step(`Could not save executive ${exec.name}: ${execSaveError.message ?? String(execSaveError)}`, "warn");
 					continue;
@@ -25866,6 +26078,10 @@ var CFG = {
 	/** Hardware ceiling of this machine. The per-batch value is chosen in the web app. */
 	maxConcurrency: envInt("RUNNER_MAX_CONCURRENCY", 20, 1, 200),
 	userId: envStr("RUNNER_USER_ID"),
+	/** Alternative to RUNNER_USER_ID: the e-mail address used to sign in to the web app. */
+	userEmail: envStr("RUNNER_USER_EMAIL"),
+	/** This machine's ngrok address (set by start.py). Users who saved it in Settings are served. */
+	publicUrl: envStr("RUNNER_PUBLIC_URL"),
 	jobIds: (envStr("RUNNER_JOB_IDS") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
 	workerUrls: (envStr("RUNNER_WORKER_URLS") ?? "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean),
 	workerSecret: envStr("RUNNER_WORKER_SECRET") ?? envStr("WORKER_SECRET"),
@@ -25878,6 +26094,8 @@ var CFG = {
 	countersMs: envInt("RUNNER_COUNTERS_SECONDS", 15, 5, 300) * 1e3,
 	idleExitMs: envInt("RUNNER_EXIT_WHEN_IDLE_MINUTES", 0, 0, 10080) * 6e4,
 	heartbeatMs: 2e4,
+	/** All runners on the same database together run at most this many rows at once (0 = no shared limit). */
+	totalRowsLimit: envInt("RUNNER_TOTAL_ROWS_LIMIT", 120, 0, 5e3),
 	/** Local backup of records + per-batch logs (kept across runs). */
 	backupDir: path.resolve(envStr("RUNNER_BACKUP_DIR") ?? "backups"),
 	/** Database size limit in MB (Free plan = 500). New rows stop at 95 %. 0 = no check. */
@@ -26319,10 +26537,11 @@ var MAX_PENDING = 1e5;
 var undeliveredFile = path.join(CFG.backupDir, "undelivered-job-logs.jsonl");
 function queueLog(job, message, level = "info") {
 	const created_at = ts();
-	pending.push({
+	const stored = isLargeBatch(job) ? compactLogLine(message) : message;
+	if (stored !== null) pending.push({
 		job_id: job.id,
 		user_id: job.user_id,
-		message,
+		message: cleanDbText(stored),
 		level,
 		created_at
 	});
@@ -26371,6 +26590,7 @@ var stopping = false;
 var lastBusyAt = Date.now();
 var runnerTableMissing = 0;
 var workerUrlWarned = false;
+var skippedUsers = /* @__PURE__ */ new Set();
 async function userContext(userId) {
 	const cached = settingsCache.get(userId);
 	if (cached && Date.now() - cached.at < 6e4) return cached;
@@ -26415,9 +26635,20 @@ async function refreshJobs() {
 	}
 	const seen = /* @__PURE__ */ new Set();
 	for (const job of data ?? []) {
+		const ctx = await userContext(job.user_id);
+		const theirUrl = ctx.settings?.osint_worker_url ?? null;
+		if (!runnerServesUser({
+			user_id: CFG.userId,
+			meta: { public_url: CFG.publicUrl }
+		}, job.user_id, theirUrl)) {
+			if (!skippedUsers.has(job.user_id)) {
+				skippedUsers.add(job.user_id);
+				say("info", `Batch "${job.name}" skipped: its owner uses their own worker (${theirUrl})`);
+			}
+			continue;
+		}
 		seen.add(job.id);
 		jobNames.set(job.id, String(job.name ?? "batch"));
-		const ctx = await userContext(job.user_id);
 		const parallel = Math.min(CFG.maxConcurrency, resolveParallelRows(job, ctx.settings, 50));
 		let st = jobs.get(job.id);
 		if (!st) {
@@ -26483,7 +26714,7 @@ async function schedule() {
 			for (const st of jobs.values()) {
 				if (stopping) return;
 				if (!st.running || st.blocked) continue;
-				const free = Math.min(CFG.maxConcurrency, dbHealth.cap) - inflight.size;
+				const free = Math.min(CFG.maxConcurrency, dbHealth.cap, sharedCap()) - inflight.size;
 				if (free <= 0) break;
 				const want = Math.min(st.parallel - st.active, free, 25);
 				if (want <= 0 || Date.now() < st.idleUntil) continue;
@@ -26666,6 +26897,7 @@ async function heartbeatRunner(status) {
 		backends: pool?.snapshot() ?? [],
 		meta: {
 			version: VERSION,
+			public_url: CFG.publicUrl,
 			pid: process.pid,
 			node: process.version,
 			slurm_job_id: process.env["SLURM_JOB_ID"] ?? null,
@@ -26694,6 +26926,31 @@ async function heartbeatRunner(status) {
 		runnerTableMissing = 0;
 		say("info", "Table worker_runners found: the web app now shows this runner as online.");
 	}
+	if (!error && status === "online") await readOtherRunners();
+}
+var others = {
+	runners: 0,
+	active: 0,
+	warnedAt: 0
+};
+async function readOtherRunners() {
+	if (!CFG.totalRowsLimit) return;
+	const since = (/* @__PURE__ */ new Date(Date.now() - 75e3)).toISOString();
+	const { data, error } = await db.from("worker_runners").select("id,active_rows").eq("status", "online").gt("last_seen", since).neq("id", RUNNER_ID).limit(200);
+	if (error) return;
+	others.runners = data?.length ?? 0;
+	others.active = (data ?? []).reduce((n, r) => n + Number(r.active_rows ?? 0), 0);
+}
+/** Rows this runner may run at once because of the other runners on the same database. */
+function sharedCap() {
+	if (!CFG.totalRowsLimit || !others.runners) return Number.POSITIVE_INFINITY;
+	const fair = Math.max(1, Math.floor(CFG.totalRowsLimit / (others.runners + 1)));
+	const cap = Math.max(fair, CFG.totalRowsLimit - others.active);
+	if (cap < CFG.maxConcurrency && Date.now() - others.warnedAt > 6e5) {
+		others.warnedAt = Date.now();
+		say("info", `${others.runners} other runner(s) online with ${others.active} row(s) in progress: this one runs at most ${cap} (all runners together ≤ ${CFG.totalRowsLimit}, RUNNER_TOTAL_ROWS_LIMIT)`);
+	}
+	return cap;
 }
 function statusLine() {
 	const upMin = (Date.now() - new Date(STARTED_AT).getTime()) / 6e4;
@@ -26769,12 +27026,37 @@ async function shutdown(reason, code = 0) {
 	]);
 	process.exit(code);
 }
+async function userIdForEmail(email) {
+	const want = email.trim().toLowerCase();
+	for (let page = 1; page <= 50; page++) {
+		const { data, error } = await db.auth.admin.listUsers({
+			page,
+			perPage: 200
+		});
+		if (error) {
+			say("warn", `Could not look up RUNNER_USER_EMAIL: ${error.message}`);
+			return null;
+		}
+		const hit = data.users.find((u) => (u.email ?? "").toLowerCase() === want);
+		if (hit) return hit.id;
+		if (data.users.length < 200) break;
+	}
+	return null;
+}
 async function main() {
 	say("info", `RECYC batch runner ${VERSION} · ${RUNNER_ID}${CFG.label ? ` · ${CFG.label}` : ""}`);
 	say("info", `This machine allows up to ${CFG.maxConcurrency} row(s) at the same time · logs → ${CFG.logDir}`);
 	say("info", `Local backup of every record and batch log → ${CFG.backupDir}`);
 	say("info", CFG.dbLimitMb ? `Database size limit ${CFG.dbLimitMb} MB (RUNNER_DB_LIMIT_MB): new rows stop at 95 %` : "Database size check off (RUNNER_DB_LIMIT_MB=0)");
-	if (CFG.userId) say("info", `Only batches of user ${CFG.userId}`);
+	if (!CFG.userId && CFG.userEmail) {
+		CFG.userId = await userIdForEmail(CFG.userEmail);
+		if (!CFG.userId) {
+			say("error", `RUNNER_USER_EMAIL=${CFG.userEmail}: no web app account with this e-mail address`);
+			process.exit(2);
+		}
+	}
+	if (CFG.userId) say("info", `Only batches of user ${CFG.userEmail ?? CFG.userId}`);
+	else say("info", (CFG.publicUrl ? `Batches of every user who has no worker URL of their own in Settings, or whose URL is ${CFG.publicUrl}` : "Batches of every user") + ". Set RUNNER_USER_EMAIL in .env to serve only your own batches.");
 	if (CFG.jobIds.length) say("info", `Only batches ${CFG.jobIds.join(", ")}`);
 	const probe = await db.from("batch_jobs").select("id", {
 		count: "exact",

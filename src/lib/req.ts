@@ -38,7 +38,8 @@ export function cleanCompanyName(raw: string): string {
       const last = parts[parts.length - 1]!.toLowerCase().replace(/[.,]/g, "");
       if (LEGAL_SUFFIXES.includes(last) || LEGAL_SUFFIXES.includes(last + ".")) {
         parts.pop();
-        name = parts.join(" ").replace(/[,\s]+$/, "");
+        // "SPECTOR & CO. INC." -> "SPECTOR" (not "SPECTOR &")
+        name = parts.join(" ").replace(/[,\s&+\-/]+$/, "");
         changed = true;
       }
     }

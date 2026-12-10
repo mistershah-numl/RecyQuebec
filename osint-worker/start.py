@@ -104,6 +104,8 @@ SETTINGS = {
     "NGROK_AUTHTOKEN": "",
     "NGROK_DOMAIN": "",
     "RUNNER_LABEL": "",            # name shown in the web app (default: host name)
+    "RUNNER_USER_EMAIL": "",       # optional: your web app login - the runner then takes only your batches
+    "RUNNER_TOTAL_ROWS_LIMIT": "120",  # all runners on the same database together: rows at once
     "RUNNER_DRAIN_SECONDS": "240",  # time given to rows in progress when stopping
     "RUNNER_EXIT_WHEN_IDLE_MINUTES": "0",  # >0: stop by itself when nothing is left to do
     "RUNNER_DB_LIMIT_MB": "500",   # Supabase plan size; new rows stop at 95 % (0 = no check)
@@ -321,7 +323,9 @@ def make_pack() -> None:
     import zipfile
 
     full = "full" in ARGS
-    out = HERE / ("recyc-runner.zip" if full else "recyc-worker.zip")
+    # 'pack full others': the same runner pack for other people's PCs - their own ngrok token/domain go in
+    for_others = full and "others" in ARGS
+    out = HERE / ("recyc-runner-others.zip" if for_others else "recyc-runner.zip" if full else "recyc-worker.zip")
     files = SHARE_FILES + (["batch-runner.mjs"] if full else [])
     missing = [f for f in files if not (HERE / f).is_file()]
     if missing:
@@ -333,12 +337,23 @@ def make_pack() -> None:
                  "# Start:  python3 start.py      (or on SLURM:  sbatch start.sbatch)"]
     for k in SHARE_KEYS:
         v = os.environ.get(k, "")
+        if for_others and k in ("NGROK_AUTHTOKEN", "NGROK_DOMAIN"):
+            env_lines.append(f"# {k}: put YOUR OWN here (dashboard.ngrok.com), then paste the printed URL in"
+                             f" the web app -> Settings -> OSINT worker" if k == "NGROK_AUTHTOKEN" else
+                             f"# {k}: your own fixed ngrok domain, or leave empty")
+            env_lines.append(f"{k}=")
+            continue
         if v or k in SHARE_KEYS[:3]:
             env_lines.append(f"{k}={v}")
     if full:
         env_lines.append("# database access for the dedicated runner - this file must stay private")
         env_lines.append(f"SUPABASE_URL={os.environ.get('SUPABASE_URL', '')}")
         env_lines.append(f"SUPABASE_SERVICE_ROLE_KEY={os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '')}")
+        env_lines.append("# your web app login e-mail: the runner then takes only your batches (empty = everyone")
+        env_lines.append("# who has no worker URL of their own in Settings)")
+        env_lines.append(f"RUNNER_USER_EMAIL={'' if for_others else os.environ.get('RUNNER_USER_EMAIL', '')}")
+        env_lines.append("# all runners on this database together run at most this many rows at once")
+        env_lines.append(f"RUNNER_TOTAL_ROWS_LIMIT={os.environ.get('RUNNER_TOTAL_ROWS_LIMIT', '120')}")
     env_lines.append("# Optional: WORKER_PROCS=8  MAX_BROWSER_PAGES=3")
     folder = "recyc-runner" if full else "recyc-worker"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -363,6 +378,9 @@ def make_pack() -> None:
     print(f"Created {out}")
     if full:
         print("Contains the worker, batch-runner.mjs, run.sh and a .env WITH your database keys.")
+        if for_others:
+            print("For another person's PC: they put their own NGROK_AUTHTOKEN in .env, start it, and paste the")
+            print("printed worker URL + secret in THEIR web app Settings -> OSINT worker. Their runner then takes their batches.")
         print("Copy it only to a machine you control. There:  unzip recyc-runner.zip && cd recyc-runner && bash run.sh")
         print("On Windows: extract it to its own folder and double-click run.bat")
         return
@@ -837,6 +855,7 @@ if use_runner:
                                                  if os.environ.get("SLURM_JOB_ID") else HOST),
         "RUNNER_DRAIN_SECONDS": cfg["RUNNER_DRAIN_SECONDS"],
         "RUNNER_EXIT_WHEN_IDLE_MINUTES": cfg["RUNNER_EXIT_WHEN_IDLE_MINUTES"],
+        "RUNNER_PUBLIC_URL": public_url or "",
     })
     restarts = 0
     while not stopping.is_set():

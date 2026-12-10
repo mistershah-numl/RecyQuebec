@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { FileSpreadsheet, Loader2, Trash2, Upload } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { Eye, EyeOff, FileSpreadsheet, Loader2, Trash2, Upload } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { AppShell } from "@/components/AppShell";
@@ -131,6 +131,22 @@ function JobsPage() {
 
 
   const [skipBands, setSkipBands] = useState<Set<string>>(new Set());
+  const [showRecent, setShowRecent] = useState(true);
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem("recyc.showRecentBatches") === "0") setShowRecent(false);
+    } catch {
+      /* private mode */
+    }
+  }, []);
+  const toggleRecent = (v: boolean) => {
+    setShowRecent(v);
+    try {
+      window.localStorage.setItem("recyc.showRecentBatches", v ? "1" : "0");
+    } catch {
+      /* private mode */
+    }
+  };
   const [skipUnknownBand, setSkipUnknownBand] = useState(false);
 
   const [checkingDupes, setCheckingDupes] = useState(false);
@@ -212,17 +228,6 @@ function JobsPage() {
     return { contact, email, phone, website };
   }, [rows, columnMap]);
 
-  /** Rows left after the employee-count filter — everything downstream uses these. */
-  const eligibleRows = useMemo(
-    () =>
-      rows.filter((r) => {
-        const band = r.employee_band;
-        if (!band) return !skipUnknownBand;
-        return !skipBands.has(band);
-      }),
-    [rows, skipBands, skipUnknownBand],
-  );
-  const excludedCount = rows.length - eligibleRows.length;
   const bandCounts = useMemo(() => {
     const map: Record<string, number> = {};
     let unknown = 0;
@@ -232,7 +237,21 @@ function JobsPage() {
     }
     return { map, unknown };
   }, [rows]);
+  /** Size codes (O, A … H) found in the file: the employee-count filter is shown only then. */
   const hasBandData = Object.keys(bandCounts.map).length > 0;
+  /** Rows left after the employee-count filter — everything downstream uses these. */
+  const eligibleRows = useMemo(
+    () =>
+      hasBandData
+        ? rows.filter((r) => {
+            const band = r.employee_band;
+            if (!band) return !skipUnknownBand;
+            return !skipBands.has(band);
+          })
+        : rows,
+    [rows, skipBands, skipUnknownBand, hasBandData],
+  );
+  const excludedCount = rows.length - eligibleRows.length;
 
   const rowKey = (r: { neq?: string | null; company_name: string }) =>
     (r.neq && String(r.neq).trim()) || r.company_name.trim().toLowerCase();
@@ -324,8 +343,8 @@ function JobsPage() {
               selected: slice.length,
             },
             ...(parallelRows !== "settings" ? { parallelRows: Number(parallelRows) } : {}),
-            skippedEmployeeBands: [...skipBands],
-            skipUnknownEmployeeBand: skipUnknownBand,
+            skippedEmployeeBands: hasBandData ? [...skipBands] : [],
+            skipUnknownEmployeeBand: hasBandData ? skipUnknownBand : false,
             keywords,
             region,
             customSites: customSites
@@ -501,6 +520,7 @@ function JobsPage() {
             ) : null}
 
 
+            {hasBandData ? (
             <div className="space-y-3 rounded-lg border border-border p-3">
               <div className="flex items-center justify-between gap-2">
                 <Label className="text-sm">Employee-count filter (sampling)</Label>
@@ -580,6 +600,7 @@ function JobsPage() {
                 </p>
               ) : null}
             </div>
+            ) : null}
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">
@@ -906,8 +927,23 @@ function JobsPage() {
 
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Recent batches</CardTitle>
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="text-base">
+                Recent batches{(jobs ?? []).length ? ` (${(jobs ?? []).length})` : ""}
+              </CardTitle>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => toggleRecent(!showRecent)}
+                aria-expanded={showRecent}
+              >
+                {showRecent ? <EyeOff className="mr-1 h-4 w-4" /> : <Eye className="mr-1 h-4 w-4" />}
+                {showRecent ? "Hide" : "Show"}
+              </Button>
+            </div>
           </CardHeader>
+          {showRecent ? (
           <CardContent className="space-y-3">
             {(jobs ?? []).length === 0 ? (
               <p className="text-sm text-muted-foreground">No batches yet.</p>
@@ -948,6 +984,7 @@ function JobsPage() {
               })
             )}
           </CardContent>
+          ) : null}
         </Card>
       </div>
       <RunnerPanel />

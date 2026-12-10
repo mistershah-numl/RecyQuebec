@@ -58,5 +58,6 @@ osint-worker/backups/
 backups/
 osint-worker/recyc-worker.zip
 osint-worker/recyc-runner.zip
+osint-worker/recyc-runner-others.zip
 osint-worker/recyc-runner/
 osint-worker/*.rar

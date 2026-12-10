@@ -49,8 +49,9 @@ import {
   type RowOutcome,
 } from "../src/lib/enrich.server";
 import { setWorkerConfig } from "../src/lib/osint.server";
-import { MAX_PARALLEL_ROWS } from "../src/lib/parallel";
+import { MAX_PARALLEL_ROWS, runnerServesUser } from "../src/lib/parallel";
 import { cleanCompanyName } from "../src/lib/req";
+import { cleanDbText, compactLogLine, isLargeBatch } from "../src/lib/db-text";
 
 const VERSION = "1.1.0";
 
@@ -72,6 +73,10 @@ const CFG = {
   /** Hardware ceiling of this machine. The per-batch value is chosen in the web app. */
   maxConcurrency: envInt("RUNNER_MAX_CONCURRENCY", 20, 1, 200),
   userId: envStr("RUNNER_USER_ID"),
+  /** Alternative to RUNNER_USER_ID: the e-mail address used to sign in to the web app. */
+  userEmail: envStr("RUNNER_USER_EMAIL"),
+  /** This machine's ngrok address (set by start.py). Users who saved it in Settings are served. */
+  publicUrl: envStr("RUNNER_PUBLIC_URL"),
   jobIds: (envStr("RUNNER_JOB_IDS") ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -90,6 +95,8 @@ const CFG = {
   countersMs: envInt("RUNNER_COUNTERS_SECONDS", 15, 5, 300) * 1000,
   idleExitMs: envInt("RUNNER_EXIT_WHEN_IDLE_MINUTES", 0, 0, 7 * 24 * 60) * 60_000,
   heartbeatMs: 20_000,
+  /** All runners on the same database together run at most this many rows at once (0 = no shared limit). */
+  totalRowsLimit: envInt("RUNNER_TOTAL_ROWS_LIMIT", 120, 0, 5000),
   /** Local backup of records + per-batch logs (kept across runs). */
   backupDir: path.resolve(envStr("RUNNER_BACKUP_DIR") ?? "backups"),
   /** Database size limit in MB (Free plan = 500). New rows stop at 95 %. 0 = no check. */
@@ -566,9 +573,11 @@ let logsSent = 0;
 const MAX_PENDING = 100_000;
 const undeliveredFile = path.join(CFG.backupDir, "undelivered-job-logs.jsonl");
 
-function queueLog(job: { id: string; user_id: string }, message: string, level = "info") {
+function queueLog(job: { id: string; user_id: string; total_rows?: number | null }, message: string, level = "info") {
   const created_at = ts();
-  pending.push({ job_id: job.id, user_id: job.user_id, message, level, created_at });
+  // Large batches: the database gets a compact copy, the local file below keeps every full line.
+  const stored = isLargeBatch(job) ? compactLogLine(message) : message;
+  if (stored !== null) pending.push({ job_id: job.id, user_id: job.user_id, message: cleanDbText(stored), level, created_at });
   jobFile(job.id).write(`${created_at} ${level.toUpperCase().padEnd(7)} ${message}\n`);
   if (pending.length >= 400) void flushLogs();
   if (pending.length > MAX_PENDING) {
@@ -632,6 +641,7 @@ let stopping = false;
 let lastBusyAt = Date.now();
 let runnerTableMissing = 0;
 let workerUrlWarned = false;
+const skippedUsers = new Set<string>();
 
 async function userContext(userId: string) {
   const cached = settingsCache.get(userId);
@@ -670,9 +680,18 @@ async function refreshJobs() {
   }
   const seen = new Set<string>();
   for (const job of data ?? []) {
+    const ctx = await userContext(job.user_id);
+    const theirUrl = (ctx.settings as { osint_worker_url?: string | null } | null)?.osint_worker_url ?? null;
+    if (!runnerServesUser({ user_id: CFG.userId, meta: { public_url: CFG.publicUrl } }, job.user_id, theirUrl)) {
+      // This user saved their own worker URL in Settings: their batches stay with their worker.
+      if (!skippedUsers.has(job.user_id)) {
+        skippedUsers.add(job.user_id);
+        say("info", `Batch "${job.name}" skipped: its owner uses their own worker (${theirUrl})`);
+      }
+      continue;
+    }
     seen.add(job.id);
     jobNames.set(job.id, String(job.name ?? "batch"));
-    const ctx = await userContext(job.user_id);
     const parallel = Math.min(CFG.maxConcurrency, resolveParallelRows(job, ctx.settings, MAX_PARALLEL_ROWS));
     let st = jobs.get(job.id);
     if (!st) {
@@ -742,7 +761,8 @@ async function schedule() {
         if (stopping) return;
         if (!st.running || st.blocked) continue;
         // dbHealth.cap: fewer rows while the database is slow, none while it is down/full.
-        const free = Math.min(CFG.maxConcurrency, dbHealth.cap) - inflight.size;
+        // sharedCap(): all runners on this database together stay under RUNNER_TOTAL_ROWS_LIMIT.
+        const free = Math.min(CFG.maxConcurrency, dbHealth.cap, sharedCap()) - inflight.size;
         if (free <= 0) break;
         const want = Math.min(st.parallel - st.active, free, 25);
         if (want <= 0 || Date.now() < st.idleUntil) continue;
@@ -938,6 +958,7 @@ async function heartbeatRunner(status: "online" | "draining" | "offline") {
     backends: pool?.snapshot() ?? [],
     meta: {
       version: VERSION,
+      public_url: CFG.publicUrl,
       pid: process.pid,
       node: process.version,
       slurm_job_id: process.env["SLURM_JOB_ID"] ?? null,
@@ -972,6 +993,44 @@ async function heartbeatRunner(status: "online" | "draining" | "offline") {
     runnerTableMissing = 0;
     say("info", "Table worker_runners found: the web app now shows this runner as online.");
   }
+  if (!error && status === "online") await readOtherRunners();
+}
+
+// ---------------------------------------------------------------- shared limit across locations
+// Several runners (different PCs / locations) write into the same database. Together they
+// never run more than RUNNER_TOTAL_ROWS_LIMIT rows at once; each one keeps at least its
+// fair share, so nobody is starved.
+const others = { runners: 0, active: 0, warnedAt: 0 };
+
+async function readOtherRunners() {
+  if (!CFG.totalRowsLimit) return;
+  const since = new Date(Date.now() - 75_000).toISOString();
+  const { data, error } = await db
+    .from("worker_runners")
+    .select("id,active_rows")
+    .eq("status", "online")
+    .gt("last_seen", since)
+    .neq("id", RUNNER_ID)
+    .limit(200);
+  if (error) return; // keep the last known numbers
+  others.runners = data?.length ?? 0;
+  others.active = (data ?? []).reduce((n, r: any) => n + Number(r.active_rows ?? 0), 0);
+}
+
+/** Rows this runner may run at once because of the other runners on the same database. */
+function sharedCap(): number {
+  if (!CFG.totalRowsLimit || !others.runners) return Number.POSITIVE_INFINITY;
+  const fair = Math.max(1, Math.floor(CFG.totalRowsLimit / (others.runners + 1)));
+  const cap = Math.max(fair, CFG.totalRowsLimit - others.active);
+  if (cap < CFG.maxConcurrency && Date.now() - others.warnedAt > 10 * 60_000) {
+    others.warnedAt = Date.now();
+    say(
+      "info",
+      `${others.runners} other runner(s) online with ${others.active} row(s) in progress: this one runs at most ${cap} ` +
+        `(all runners together ≤ ${CFG.totalRowsLimit}, RUNNER_TOTAL_ROWS_LIMIT)`,
+    );
+  }
+  return cap;
 }
 
 function statusLine() {
@@ -1071,6 +1130,21 @@ async function shutdown(reason: string, code = 0) {
   process.exit(code);
 }
 
+async function userIdForEmail(email: string): Promise<string | null> {
+  const want = email.trim().toLowerCase();
+  for (let page = 1; page <= 50; page++) {
+    const { data, error } = await db.auth.admin.listUsers({ page, perPage: 200 });
+    if (error) {
+      say("warn", `Could not look up RUNNER_USER_EMAIL: ${error.message}`);
+      return null;
+    }
+    const hit = data.users.find((u) => (u.email ?? "").toLowerCase() === want);
+    if (hit) return hit.id;
+    if (data.users.length < 200) break;
+  }
+  return null;
+}
+
 async function main() {
   say("info", `RECYC batch runner ${VERSION} · ${RUNNER_ID}${CFG.label ? ` · ${CFG.label}` : ""}`);
   say("info", `This machine allows up to ${CFG.maxConcurrency} row(s) at the same time · logs → ${CFG.logDir}`);
@@ -1081,7 +1155,21 @@ async function main() {
       ? `Database size limit ${CFG.dbLimitMb} MB (RUNNER_DB_LIMIT_MB): new rows stop at 95 %`
       : "Database size check off (RUNNER_DB_LIMIT_MB=0)",
   );
-  if (CFG.userId) say("info", `Only batches of user ${CFG.userId}`);
+  if (!CFG.userId && CFG.userEmail) {
+    CFG.userId = await userIdForEmail(CFG.userEmail);
+    if (!CFG.userId) {
+      say("error", `RUNNER_USER_EMAIL=${CFG.userEmail}: no web app account with this e-mail address`);
+      process.exit(2);
+    }
+  }
+  if (CFG.userId) say("info", `Only batches of user ${CFG.userEmail ?? CFG.userId}`);
+  else
+    say(
+      "info",
+      (CFG.publicUrl
+        ? `Batches of every user who has no worker URL of their own in Settings, or whose URL is ${CFG.publicUrl}`
+        : "Batches of every user") + ". Set RUNNER_USER_EMAIL in .env to serve only your own batches.",
+    );
   if (CFG.jobIds.length) say("info", `Only batches ${CFG.jobIds.join(", ")}`);
 
   const probe = await db.from("batch_jobs").select("id", { count: "exact", head: true }).eq("status", "running");
