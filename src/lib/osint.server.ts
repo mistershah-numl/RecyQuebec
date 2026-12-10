@@ -287,7 +287,13 @@ export type Evidence = {
     extraction_points: string[];
     html_preview: string;
   }>;
+  /** Pages the worker could not use and why (captcha, firewall, HTTP error, timeout...). */
+  hurdles?: string[];
 };
+
+/** Worker log lines that explain a page or source that did not work. */
+const HURDLE_LINE =
+  /CAPTCHA|PAGE FAILED|Blocked by the site's firewall|not readable directly|Google Maps FAILED|Google Maps: no business|Guessed domain \S+ skipped|could not be opened|company deadline reached|NO search results at all|Browser initialization warning|worker internal error/i;
 
 export type StatusVote = {
   /** Normalised verdict. */
@@ -2071,6 +2077,7 @@ export async function gatherEvidence(
       ]),
     ).slice(0, 30),
     rawExecutionSources: tool?.rawExecutionSources?.slice(0, 20) ?? [],
+    hurdles: Array.from(new Set([...(tool?.fullLog ?? []), ...trail].filter((l) => HURDLE_LINE.test(l)))).slice(0, 40),
   };
 }
 

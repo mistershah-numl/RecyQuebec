@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { Eye, EyeOff, FileSpreadsheet, Loader2, Trash2, Upload } from "lucide-react";
+import { FileSpreadsheet, Loader2, PanelRightClose, PanelRightOpen, Trash2, Upload } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
@@ -381,8 +381,22 @@ function JobsPage() {
 
   return (
     <AppShell title="Batch Jobs" description="Upload a Quebec REQ file and execute a range of rows">
-      <div className="grid gap-6 lg:grid-cols-[1.15fr_1fr]">
-        <Card>
+      {!showRecent ? (
+        <div className="mb-4 flex justify-end">
+          <Button type="button" size="sm" variant="outline" onClick={() => toggleRecent(true)} aria-expanded={false}>
+            <PanelRightOpen className="mr-1 h-4 w-4" />
+            Show recent batches{(jobs ?? []).length ? ` (${(jobs ?? []).length})` : ""}
+          </Button>
+        </div>
+      ) : null}
+      <div
+        className={
+          showRecent
+            ? "grid gap-6 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] xl:grid-cols-[minmax(0,1.6fr)_minmax(320px,1fr)]"
+            : "grid gap-6"
+        }
+      >
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle className="text-base">1 · Upload REQ file</CardTitle>
             <CardDescription>
@@ -462,10 +476,12 @@ function JobsPage() {
                     starting point and the search fills in what is missing.
                   </p>
                 </div>
-                <div className="grid gap-2 sm:grid-cols-2">
+                <div className={`grid gap-2 sm:grid-cols-2 ${showRecent ? "" : "xl:grid-cols-3"}`}>
                   {COLUMN_ROLES.map((role) => (
                     <div key={role.key} className="flex items-center justify-between gap-2 text-xs">
-                      <span className={role.key === "company" ? "font-medium" : "text-muted-foreground"}>{role.label}</span>
+                      <span className={`min-w-0 truncate ${role.key === "company" ? "font-medium" : "text-muted-foreground"}`}>
+                        {role.label}
+                      </span>
                       <Select
                         value={columnMap[role.key as ColumnRole] ?? "__none"}
                         onValueChange={(v) => {
@@ -475,7 +491,7 @@ function JobsPage() {
                           applyColumns(next, mergeRepeated, true);
                         }}
                       >
-                        <SelectTrigger className="h-7 w-44 text-xs">
+                        <SelectTrigger className="h-7 w-40 max-w-[60%] shrink-0 text-xs sm:w-44">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -522,9 +538,9 @@ function JobsPage() {
 
             {hasBandData ? (
             <div className="space-y-3 rounded-lg border border-border p-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <Label className="text-sm">Employee-count filter (sampling)</Label>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <Button
                     type="button"
                     size="sm"
@@ -553,7 +569,7 @@ function JobsPage() {
                 Tick a range to leave those companies out of this batch. They stay in your file, so you can
                 run them later as their own batch.
               </p>
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className={`grid gap-2 sm:grid-cols-2 ${showRecent ? "" : "lg:grid-cols-3 xl:grid-cols-4"}`}>
                 {EMPLOYEE_BANDS.map((b) => (
                   <label key={b.code} className="flex items-center gap-2 text-xs">
                     <Checkbox
@@ -925,8 +941,9 @@ function JobsPage() {
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader>
+        {showRecent ? (
+        <Card className="min-w-0 self-start lg:sticky lg:top-4 lg:flex lg:max-h-[calc(100vh-2rem)] lg:flex-col">
+          <CardHeader className="shrink-0">
             <div className="flex items-center justify-between gap-2">
               <CardTitle className="text-base">
                 Recent batches{(jobs ?? []).length ? ` (${(jobs ?? []).length})` : ""}
@@ -935,16 +952,16 @@ function JobsPage() {
                 type="button"
                 size="sm"
                 variant="ghost"
-                onClick={() => toggleRecent(!showRecent)}
-                aria-expanded={showRecent}
+                onClick={() => toggleRecent(false)}
+                aria-expanded={true}
+                title="Hide this panel and give the page its full width"
               >
-                {showRecent ? <EyeOff className="mr-1 h-4 w-4" /> : <Eye className="mr-1 h-4 w-4" />}
-                {showRecent ? "Hide" : "Show"}
+                <PanelRightClose className="mr-1 h-4 w-4" />
+                Hide
               </Button>
             </div>
           </CardHeader>
-          {showRecent ? (
-          <CardContent className="space-y-3">
+          <CardContent className="space-y-3 lg:min-h-0 lg:overflow-y-auto">
             {(jobs ?? []).length === 0 ? (
               <p className="text-sm text-muted-foreground">No batches yet.</p>
             ) : (
@@ -954,6 +971,7 @@ function JobsPage() {
                   <div key={job.id} className="rounded-lg border border-border p-3">
                     <div className="flex items-start justify-between gap-2">
                       <Link
+                        title={job.name}
                         to="/jobs/$jobId"
                         params={{ jobId: job.id }}
                         className="min-w-0 flex-1 truncate text-sm font-medium hover:underline"
@@ -984,8 +1002,8 @@ function JobsPage() {
               })
             )}
           </CardContent>
-          ) : null}
         </Card>
+        ) : null}
       </div>
       <RunnerPanel />
       <AlertDialog open={dupes !== null} onOpenChange={(o) => !o && setDupes(null)}>

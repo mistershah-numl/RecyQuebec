@@ -23778,7 +23778,8 @@ async function gatherEvidence(company, options = {}) {
 			...socials.instagram ? [socials.instagram] : [],
 			...socials.google_maps ? [socials.google_maps] : []
 		])).slice(0, 30),
-		rawExecutionSources: tool?.rawExecutionSources?.slice(0, 20) ?? []
+		rawExecutionSources: tool?.rawExecutionSources?.slice(0, 20) ?? [],
+		hurdles: Array.from(new Set([...tool?.fullLog ?? [], ...trail].filter((l) => HURDLE_LINE.test(l)))).slice(0, 40)
 	};
 }
 function companyTokens(name) {
@@ -23872,7 +23873,7 @@ async function scrapeProposedSite(domain, postalHint, signal, anchor) {
 		address: extractAddress(text, postalHint)
 	};
 }
-var UA, BAD_DOMAINS, PHONE_RE, VALID_CANADIAN_AREA_CODES, TITLE_WORDS, DISSOLVED_RE, INACTIVE_RE, ACTIVE_RE, EMPTY_DISSOLUTION_RE, STATUS_LABEL_RE, runtimeWorker, STATIC_ASSET_EXT, SEARCH_ENGINE_HOSTS, FOREIGN_TLDS, CANADA_MARKER, FOREIGN_LOCATION_MARKER, NON_NAME_WORDS, CONTACT_HINT, REGISTRY_HOSTS, CA_ADDRESS_RE;
+var UA, BAD_DOMAINS, PHONE_RE, VALID_CANADIAN_AREA_CODES, TITLE_WORDS, HURDLE_LINE, DISSOLVED_RE, INACTIVE_RE, ACTIVE_RE, EMPTY_DISSOLUTION_RE, STATUS_LABEL_RE, runtimeWorker, STATIC_ASSET_EXT, SEARCH_ENGINE_HOSTS, FOREIGN_TLDS, CANADA_MARKER, FOREIGN_LOCATION_MARKER, NON_NAME_WORDS, CONTACT_HINT, REGISTRY_HOSTS, CA_ADDRESS_RE;
 var init_osint_server = __esmMin((() => {
 	init_email_junk();
 	init_domain_guard();
@@ -24015,6 +24016,7 @@ var init_osint_server = __esmMin((() => {
 		"905"
 	]);
 	TITLE_WORDS = "(?:pr[ée]sident(?:e)?(?:[- ]directeur[- ]g[ée]n[ée]ral)?|vice[- ]pr[ée]sident(?:e)?|direct(?:eur|rice)(?:\\s+g[ée]n[ée]ral(?:e)?|\\s+d'[ée]tudes|\\s+des\\s+[ée]tudes)?|propri[ée]taire|fondat(?:eur|rice)|associ[ée](?:e)?|g[ée]rant(?:e)?|administrat(?:eur|rice)|recteur|rectrice|doyen(?:ne)?|principal(?:e)?|provost|chancellor|coordonnat(?:eur|rice)|secr[ée]taire(?:\\s+g[ée]n[ée]ral(?:e)?|[- /]tr?[ée]sori[èe]re|[- /]tr?[ée]sorier)?|tr?[ée]sorier(?:i[èe]re)?|dg|pdg|chief executive officer|ceo|cfo|coo|cto|cmo|cro|president|owner|founder|general manager|managing director|partner|executive director|director|vp|vice[- ]president|dentiste|chirurgien(?:ne)?(?:\\s+dentiste)?|docteur(?:e)?|dr|m[ée]decin|avocat(?:e)?|notaire|comptable|gestionnaire)";
+	HURDLE_LINE = /CAPTCHA|PAGE FAILED|Blocked by the site's firewall|not readable directly|Google Maps FAILED|Google Maps: no business|Guessed domain \S+ skipped|could not be opened|company deadline reached|NO search results at all|Browser initialization warning|worker internal error/i;
 	DISSOLVED_RE = /\b(dissolved|dissoute|dissolution\s+(?:completed|date)|radi[ée]e?(?:\s+d'?office)?|struck\s+off|cancelled|annul[ée]e)\b/i;
 	INACTIVE_RE = /\b(inactive|inactif|suspended|suspendue|non\s+conforme)\b/i;
 	ACTIVE_RE = /\b(active|actif|immatricul[ée]e?|in\s+good\s+standing|en\s+vigueur)\b/i;
@@ -25177,6 +25179,7 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 	}
 	if (known.website && !evidence.domain) evidence.domain = known.website;
 	if (!targets.skipOsint) await onStep(`OSINT done · ${evidence.pagesScraped} pages · domain ${evidence.domain ?? "not found"} · ${evidence.emails.length} email(s) · ${evidence.phones.length} phone(s) · ${evidence.people.length} people`, evidence.pagesScraped ? "info" : "warn");
+	for (const h of evidence.hurdles ?? []) await onStep(`Hurdle: ${h.replace(/^worker:\s*/, "")}`, /CAPTCHA|FAILED|Blocked|deadline/i.test(h) ? "warn" : "info");
 	if (evidence.trail.length) await onStep(`Sources: ${evidence.trail.join(" · ")}`);
 	if (evidence.socials.linkedin) await onStep(`LinkedIn: ${evidence.socials.linkedin}`);
 	if (evidence.socials.facebook) await onStep(`Facebook: ${evidence.socials.facebook}`);

@@ -1120,6 +1120,10 @@ export async function enrichCompany(
         `${evidence.emails.length} email(s) · ${evidence.phones.length} phone(s) · ${evidence.people.length} people`,
       evidence.pagesScraped ? "info" : "warn",
     );
+  // One line per obstacle (captcha, firewall, HTTP error...), so a batch log shows what went wrong where.
+  for (const h of evidence.hurdles ?? []) {
+    await onStep(`Hurdle: ${h.replace(/^worker:\s*/, "")}`, /CAPTCHA|FAILED|Blocked|deadline/i.test(h) ? "warn" : "info");
+  }
   if (evidence.trail.length) await onStep(`Sources: ${evidence.trail.join(" · ")}`);
   if (evidence.socials.linkedin) await onStep(`LinkedIn: ${evidence.socials.linkedin}`);
   if (evidence.socials.facebook) await onStep(`Facebook: ${evidence.socials.facebook}`);

@@ -714,7 +714,124 @@ def clean_html_to_markdown(raw_html: str) -> str:
         return BeautifulSoup(raw_html, "html.parser").get_text(" ", strip=True)
 
 
+# ---------------------------------------------------------------- why a page could not be read
+# Pages that are nothing but a bot check: these markers alone are enough.
+CAPTCHA_STRONG = (
+    ("Cloudflare browser check", ("<title>just a moment", "cf-browser-verification", "checking your browser before")),
+    ("DataDome", ("captcha-delivery.com",)),
+    ("PerimeterX / HUMAN", ("px-captcha", "_pxcaptcha")),
+    ("Google 'unusual traffic'", ("our systems have detected unusual traffic",)),
+)
+# Also found on normal pages (contact-form captcha, Cloudflare scripts): they only count
+# when the page has almost no readable text.
+CAPTCHA_WEAK = (
+    ("google reCAPTCHA", ("g-recaptcha", "recaptcha/api", "www.google.com/recaptcha")),
+    ("hCaptcha", ("hcaptcha.com", "h-captcha")),
+    ("Cloudflare Turnstile", ("challenges.cloudflare.com/turnstile", "cf-turnstile")),
+    ("Cloudflare challenge", ("cf-challenge", "challenge-platform")),
+    ("AWS WAF captcha", ("awswaf", "aws-waf-token")),
+    ("Bing / Microsoft check", ("b_captcha", "verify you are a human")),
+    ("generic captcha", ("captcha", "are you a robot", "êtes-vous un robot", "prove you're human")),
+)
+FIREWALL_MARKERS = (
+    ("Akamai", ("errors.edgesuite.net", "reference&#32;&#35;", "access denied</h1>")),
+    ("Imperva / Incapsula", ("incapsula incident", "_incapsula_resource")),
+    ("Sucuri", ("sucuri website firewall", "sucuri.net")),
+    ("Cloudflare block", ("attention required! | cloudflare", "cf-error-details", "sorry, you have been blocked")),
+    ("site firewall", ("the requested url was rejected", "site-firewall@", "/blocked.html", "request rejected")),
+)
+
+
+def visible_text_length(html: str) -> int:
+    body = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", html[:200000])
+    return len(re.sub(r"\s+", " ", re.sub(r"(?s)<[^>]+>", " ", body)).strip())
+
+
+def captcha_kind(html: str) -> Optional[str]:
+    """Name of the captcha / bot check shown INSTEAD of the page, if any."""
+    if not html:
+        return None
+    low = html[:60000].lower()
+    for name, marks in CAPTCHA_STRONG:
+        if any(m in low for m in marks):
+            return name
+    weak = next((name for name, marks in CAPTCHA_WEAK if any(m in low for m in marks)), None)
+    if weak and visible_text_length(html) < 600:
+        return weak
+    return None
+
+
+def firewall_kind(html: str) -> Optional[str]:
+    if not html:
+        return None
+    low = html[:20000].lower()
+    for name, marks in FIREWALL_MARKERS:
+        if any(m in low for m in marks):
+            return name
+    return None
+
+
+HTTP_REASONS = {
+    400: "bad request", 401: "login required", 402: "payment required", 403: "access forbidden (403)",
+    404: "page not found (404)", 405: "method not allowed", 406: "not acceptable (bot filter)", 408: "server timeout",
+    410: "page removed (410)", 429: "too many requests - rate limited (429)", 451: "blocked for legal reasons",
+    500: "server error (500)", 502: "bad gateway (502)", 503: "site unavailable / overloaded (503)",
+    504: "gateway timeout (504)", 520: "Cloudflare: origin error (520)", 521: "Cloudflare: site is down (521)",
+    522: "Cloudflare: connection timed out (522)", 523: "Cloudflare: origin unreachable (523)",
+    525: "Cloudflare: SSL handshake failed (525)", 526: "Cloudflare: invalid SSL certificate (526)",
+}
+
+
+def error_reason(e: Any) -> str:
+    """Plain words for a network exception."""
+    text = str(e) or e.__class__.__name__
+    low = text.lower()
+    if isinstance(e, httpx.ConnectTimeout) or "connecttimeout" in low:
+        return "no answer from the server (connect timeout)"
+    if isinstance(e, httpx.ReadTimeout) or isinstance(e, httpx.TimeoutException) or "timeout" in low:
+        return "server too slow (timed out)"
+    if "name_not_resolved" in low or "getaddrinfo" in low or "name or service not known" in low or "nodename" in low:
+        return "domain does not exist (DNS)"
+    if "ssl" in low or "certificate" in low or "cert_" in low:
+        return f"SSL / certificate problem ({text[:80]})"
+    if "connection refused" in low or "err_connection_refused" in low:
+        return "connection refused"
+    if "connection reset" in low or "err_connection_reset" in low or "remoteprotocolerror" in low:
+        return "connection dropped by the server"
+    if "too many redirects" in low or "err_too_many_redirects" in low:
+        return "redirect loop"
+    if "http2" in low or "err_http2" in low:
+        return "HTTP/2 protocol error"
+    if "static asset" in low:
+        return "file, not a page (skipped)"
+    if "bad host blocked" in low:
+        return "host on the blocked list"
+    if "render deadline" in low:
+        return text
+    return text[:120]
+
+
+def page_hurdle(status: int, html: str, error: Any = None) -> Optional[str]:
+    """Why this answer is not a usable page (None = usable)."""
+    kind = captcha_kind(html or "")
+    if kind:
+        return f"CAPTCHA detected ({kind})"
+    fw = firewall_kind(html or "")
+    if fw:
+        return f"blocked by firewall ({fw})"
+    if error:
+        return error_reason(error)
+    if status and status >= 400:
+        return HTTP_REASONS.get(status, f"HTTP error {status}")
+    if not html:
+        return "empty answer"
+    if len(html) <= 200:
+        return f"page almost empty ({len(html)} characters)"
+    return None
+
+
 async def fetch_text(url: str, wait_ms: int = 900, allow_browser: bool = True) -> Dict[str, Any]:
+    hurdle: Optional[str] = None
     try:
         async with httpx.AsyncClient(
             timeout=8, follow_redirects=True, verify=False,
@@ -722,7 +839,8 @@ async def fetch_text(url: str, wait_ms: int = 900, allow_browser: bool = True) -
         ) as client:
             r = await client.get(url)
             if r.status_code == 404:
-                return {"html": "", "url": str(r.url), "ok": False, "status": 404}
+                return {"html": "", "url": str(r.url), "ok": False, "status": 404, "hurdle": HTTP_REASONS[404]}
+            hurdle = page_hurdle(r.status_code, r.text)
             if r.status_code < 400 and len(r.text) > 200 and "Just a moment" not in r.text:
                 return {"html": unmask_cloudflare_emails(r.text), "url": str(r.url), "ok": True, "status": r.status_code}
             # tiny page that only redirects with JavaScript / meta refresh (obox.group -> /fr)
@@ -732,16 +850,22 @@ async def fetch_text(url: str, wait_ms: int = 900, allow_browser: bool = True) -
                 if r2.status_code < 400 and len(r2.text) > 200 and "Just a moment" not in r2.text:
                     return {"html": unmask_cloudflare_emails(r2.text), "url": str(r2.url), "ok": True,
                             "status": r2.status_code}
-    except Exception:
-        pass
+                hurdle = page_hurdle(r2.status_code, r2.text)
+    except Exception as e:
+        hurdle = error_reason(e)
     if not allow_browser:
-        return {"html": "", "url": url, "ok": False, "status": 0}
+        return {"html": "", "url": url, "ok": False, "status": 0, "hurdle": hurdle or "no usable answer"}
     out = await render(RenderIn(url=url, wait_ms=wait_ms), x_worker_secret=WORKER_SECRET or None)
+    status = out.get("status", 200 if out.get("ok") else 0)
+    browser_hurdle = page_hurdle(status or 0, out.get("html", ""), out.get("error")) if not out.get("ok") \
+        else (f"CAPTCHA detected ({captcha_kind(out.get('html', ''))})" if captcha_kind(out.get("html", "")) else None)
     return {
         "html": unmask_cloudflare_emails(out.get("html", "")),
         "url": out.get("url", url),
         "ok": out.get("ok", False),
-        "status": out.get("status", 200 if out.get("ok") else 0),
+        "status": status,
+        "hurdle": browser_hurdle,
+        "direct_hurdle": hurdle,
     }
 
 
@@ -1468,7 +1592,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
                         if (u.startswith("http") and host and not any(b in host for b in BAD_HOSTS)
                                 and (not link_filter or link_filter(u)) and u not in results):
                             results.append(u)
-                _engine_answered("searxng", r.status_code, len(results) - found_before)
+                _engine_answered("searxng", r.status_code, len(results) - found_before, r.text)
         except Exception as e:
             _engine_failed("searxng", e)
 
@@ -1524,7 +1648,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
                     for l in _extract_search_links(r.text, link_filter):
                         if l not in results:
                             results.append(l)
-                _engine_answered("duckduckgo", r.status_code, len(results) - found_before)
+                _engine_answered("duckduckgo", r.status_code, len(results) - found_before, r.text)
         except Exception as e:
             _engine_failed("duckduckgo", e)
 
@@ -1542,7 +1666,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
                     for l in _extract_search_links(r.text, link_filter):
                         if l not in results:
                             results.append(l)
-                _engine_answered("bing", r.status_code, len(results) - found_before)
+                _engine_answered("bing", r.status_code, len(results) - found_before, r.text)
         except Exception as e:
             _engine_failed("bing", e)
 
@@ -1560,7 +1684,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
                     for l in _extract_search_links(r.text, link_filter):
                         if l not in results:
                             results.append(l)
-                _engine_answered("yahoo", r.status_code, len(results) - found_before)
+                _engine_answered("yahoo", r.status_code, len(results) - found_before, r.text)
         except Exception as e:
             _engine_failed("yahoo", e)
 
@@ -1590,7 +1714,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
                         for l in _extract_search_links(r.text, _engine_filter):
                             if l not in results:
                                 results.append(l)
-                    _engine_answered(engine, r.status_code, len(results) - found_before)
+                    _engine_answered(engine, r.status_code, len(results) - found_before, r.text)
             except Exception as e:
                 _engine_failed(engine, e)
 
@@ -1745,7 +1869,7 @@ def _stat(engine: str, key: str, n: int = 1) -> None:
     stats = _search_stats.get()
     if stats is not None:
         row = stats.setdefault(engine, {"calls": 0, "links": 0, "empty": 0, "http_error": 0,
-                                        "timeout": 0, "unreachable": 0, "skipped": 0})
+                                        "timeout": 0, "unreachable": 0, "skipped": 0, "captcha": 0})
         row[key] = row.get(key, 0) + n
 
 
@@ -1759,13 +1883,18 @@ def _engine_allowed(engine: str) -> bool:
     return True
 
 
-def _engine_answered(engine: str, status: int, new_links: int) -> None:
+def _engine_answered(engine: str, status: int, new_links: int, html: str = "") -> None:
     if not WORKER_EXTRAS:
         return
     _engine_health.pop(engine, None)
     _stat(engine, "calls")
     _stat(engine, "links", new_links)
-    if status != 200:
+    kind = captcha_kind(html) if new_links == 0 and html else None
+    if kind or status == 429:
+        _stat(engine, "captcha")
+        print(f"   [SEARCH] {engine}: {'CAPTCHA detected (' + kind + ')' if kind else 'rate limited (429)'}"
+              f" - no results from this engine", flush=True)
+    elif status != 200:
         _stat(engine, "http_error")
     elif new_links == 0:
         _stat(engine, "empty")
@@ -1796,7 +1925,7 @@ def search_summary(stats: Optional[Dict[str, Dict[str, int]]]) -> Optional[str]:
     for engine, r in stats.items():
         total += r.get("links", 0)
         bits = [f"{r.get('calls', 0)} searches", f"{r.get('links', 0)} links"]
-        for key, label in (("empty", "no results"), ("unreachable", "unreachable"), ("timeout", "too slow"),
+        for key, label in (("captcha", "CAPTCHA / rate limit"), ("empty", "no results"), ("unreachable", "unreachable"), ("timeout", "too slow"),
                            ("http_error", "errors"), ("skipped", "skipped")):
             if r.get(key):
                 bits.append(f"{r[key]} {label}")
@@ -2547,14 +2676,41 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         nonlocal browser_budget
         direct = await fetch_text(url, wait_ms=wait_ms, allow_browser=False)
         if WORKER_EXTRAS and is_block_page(direct.get("html", "")):
-            direct = {**direct, "html": "", "ok": False, "blocked": True}
-        if direct["html"] or browser_budget <= 0:
+            direct = {**direct, "html": "", "ok": False, "blocked": True,
+                      "hurdle": page_hurdle(0, direct.get("html", "")) or "blocked by firewall"}
+        if WORKER_EXTRAS and direct.get("html"):
+            kind = captcha_kind(direct["html"])
+            if kind:
+                direct = {**direct, "html": "", "ok": False, "blocked": True, "hurdle": f"CAPTCHA detected ({kind})"}
+        if direct["html"]:
+            return direct
+        first = direct.get("hurdle") or "no usable answer"
+        if browser_budget <= 0:
+            if WORKER_EXTRAS:
+                log.append(f"PAGE FAILED {url} -> {first}; not retried in the browser "
+                           f"(browser budget for this company used up)")
             return direct
         browser_budget -= 1
+        if WORKER_EXTRAS:
+            log.append(f"Page not readable directly ({first}) - retrying in the browser: {url}")
         rendered = await fetch_text(url, wait_ms=wait_ms, allow_browser=True)
         if WORKER_EXTRAS and is_block_page(rendered.get("html", "")):
-            log.append(f"Blocked by the site's firewall (page ignored): {url}")
-            return {**rendered, "html": "", "ok": False, "blocked": True}
+            why = page_hurdle(0, rendered.get("html", "")) or "blocked by firewall"
+            if why.startswith("CAPTCHA"):
+                log.append(f"{why} on {url} - captcha not solved, page skipped, moving on")
+            else:
+                log.append(f"Blocked by the site's firewall (page ignored): {url} -> {why}")
+            return {**rendered, "html": "", "ok": False, "blocked": True, "hurdle": why}
+        if WORKER_EXTRAS:
+            kind = captcha_kind(rendered.get("html", ""))
+            if kind:
+                log.append(f"CAPTCHA detected ({kind}) on {url} - captcha not solved, page skipped, moving on")
+                return {**rendered, "html": "", "ok": False, "blocked": True, "hurdle": f"CAPTCHA detected ({kind})"}
+            if not rendered.get("html"):
+                log.append(f"PAGE FAILED {url} -> direct: {first}; browser: "
+                           f"{rendered.get('hurdle') or 'no usable answer'}")
+            elif not rendered.get("ok"):
+                log.append(f"Page opened in the browser with problems ({rendered.get('hurdle') or 'status ' + str(rendered.get('status'))}): {url}")
         return rendered
 
     def add_raw_source(url: str, html: str, extraction_points: List[str], selector: str = ""):
@@ -2578,6 +2734,14 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     try:
         print(f"   [MAPS] Reconnaissance: '{maps_query}'...", flush=True)
         maps_result = await _search_google_maps_impl(maps_query)
+        if WORKER_EXTRAS and maps_result:
+            m_kind = captcha_kind(maps_result.get("html") or "")
+            if m_kind:
+                log.append(f"Google Maps: CAPTCHA detected ({m_kind}) - captcha not solved, Maps skipped for this company")
+            elif maps_result.get("error"):
+                log.append(f"Google Maps FAILED: {error_reason(maps_result['error'])}")
+            elif not (maps_result.get("address") or maps_result.get("phone") or maps_result.get("website")):
+                log.append("Google Maps: no business listing found for this name and city")
         if maps_result:
             maps_addr = maps_result.get("address")
             maps_phone = maps_result.get("phone")
@@ -2619,7 +2783,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 socials["maps.google.com"] = f"https://www.google.com/maps/search/{quote_plus(maps_query)}/"
             sync_state()
     except Exception as e:
-        log.append(f"Google Maps recon pass: {e}")
+        log.append(f"Google Maps recon pass: {error_reason(e) if WORKER_EXTRAS else e}")
         sync_state()
 
     person_name: Optional[str] = None
@@ -2660,11 +2824,15 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 cand = await osint_fetch(f"https://{g_dom}", wait_ms=1200)  # sites built only in JavaScript
             g_html = cand.get("html") or ""
             if not g_html or is_block_page(g_html) or PARKED_RE.search(g_html[:20000]):
+                why = ("parked / for-sale domain" if g_html and PARKED_RE.search(g_html[:20000])
+                       else page_hurdle(0, g_html) if g_html else cand.get("hurdle") or "could not be opened")
+                log.append(f"Guessed domain {g_dom} skipped: {why}")
                 continue
             g_txt = clean_html_to_markdown(g_html)
             g_low = deaccent(g_txt)
             host_words = [w for w in name_words if w in g_dom.split(".")[0] and w not in GUESS_SKIP_WORDS]
             if not any(word_in(w, g_low) for w in (host_words or name_words)):
+                log.append(f"Guessed domain {g_dom} skipped: the company name is not on the page")
                 continue
             g_label = g_dom.split(".")[0].replace("-", "")
             # rose.ca for "Rose Cafe", erabliere.ca for "Erabliere Dupont": one common word is not enough,
