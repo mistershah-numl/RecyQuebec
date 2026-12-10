@@ -16,6 +16,8 @@
 // ============================================================================
 import { buildReferences, collectiveScore, getEvidenceRubric, scoreLabel } from "./domain-authority";
 import { addressFromSourceRow, activityFromSourceRow, tradeNamesFromSourceRow, cleanCompanyName, cityFromSourceRow } from "./req";
+import { knownContactFromSourceRow, sourceValue, type ColumnMap } from "./columns";
+import { isRoleMailbox } from "./export-format";
 import { cleanPersonName, isValidPersonName, isInstitutionalName, type Evidence } from "./osint.server";
 import {
   guardRow,
@@ -620,6 +622,8 @@ export type EnrichTargets = {
    * people found there, one row each. Missing (older batches) = 10, as before.
    */
   contactsPerCompany?: number;
+  /** Which uploaded column holds what (company, contact name, phone...). Missing = detect from the headers. */
+  columnMap?: Record<string, string>;
   registry?: boolean;
   directories?: boolean;
   address?: boolean;
@@ -989,11 +993,34 @@ export async function enrichCompany(
   signal?: AbortSignal,
 ): Promise<EnrichResult> {
   // Rows uploaded before their city column was recognised get it from the stored source row.
-  const row = { ...rowIn, city: rowIn.city ?? cityFromSourceRow(rowIn.source_row ?? {}) };
+  const src = rowIn.source_row ?? {};
+  const colMap = (targets.columnMap ?? null) as ColumnMap | null;
+  const row = {
+    ...rowIn,
+    city: rowIn.city ?? cityFromSourceRow(src) ?? sourceValue(src, "city", colMap),
+  };
   const clean = cleanCompanyName(row.company_name);
-  const inputAddress = addressFromSourceRow(row.source_row ?? {});
-  const inputActivity = activityFromSourceRow(row.source_row ?? {});
-  const inputTradeNames = tradeNamesFromSourceRow(row.source_row ?? {});
+  const inputAddress = addressFromSourceRow(src) ?? sourceValue(src, "address", colMap);
+  const inputActivity = activityFromSourceRow(src) ?? sourceValue(src, "activity", colMap);
+  let inputTradeNames = tradeNamesFromSourceRow(src);
+  if (!inputTradeNames.length) {
+    const other = sourceValue(src, "tradeNames", colMap);
+    if (other) inputTradeNames = other.split(";").map((x) => x.trim()).filter((x) => x.length > 1);
+  }
+  // contact, phone, email or website the uploaded file already gives (iCRIQ lists the president)
+  const known = knownContactFromSourceRow(src, colMap);
+  if (known.name || known.email || known.phone || known.website) {
+    await onStep(
+      `From the uploaded file: ${[
+        known.name ? `contact ${known.name}${known.title ? ` (${known.title})` : ""}` : null,
+        known.email ? `email ${known.email}` : null,
+        known.phone ? `phone ${known.phone}` : null,
+        known.website ? `website ${known.website}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")}`,
+    );
+  }
 
   // ---------- STAGE 1 — OSINT: search engines, socials, site crawl ----------
   await onStep(`OSINT search started · "${clean}" · ${targets.region ?? "Canada"}${row.city ? ` · ${row.city}` : ""}`);
@@ -1038,6 +1065,7 @@ export async function enrichCompany(
         address: inputAddress ?? undefined,
         activity: inputActivity ?? undefined,
         trade_names: inputTradeNames,
+        known_contact: known.name || known.website ? { name: known.name, title: known.title, website: known.website } : undefined,
       },
       {
         registry: targets.registry,
@@ -1062,6 +1090,25 @@ export async function enrichCompany(
   }
   }
 
+
+  // What the file gave goes in as evidence: the named contact first (they are who the
+  // batch is about), the file's email as a candidate that still gets verified, the file's
+  // phone and website when the search found none.
+  if (known.name) {
+    const at = evidence.people.findIndex((p) => p.name.trim().toLowerCase() === known.name!.toLowerCase());
+    const entry = at >= 0 ? evidence.people.splice(at, 1)[0]! : { name: known.name, title: known.title ?? "" };
+    if (!entry.title && known.title) entry.title = known.title;
+    evidence.people.unshift(entry);
+  }
+  if (known.email && !evidence.emails.some((e) => e.toLowerCase() === known.email)) {
+    evidence.emails.unshift(known.email);
+    if (known.name && !evidence.people[0]!.email) evidence.people[0]!.email = known.email;
+  }
+  if (known.phone && targets.phone !== false) {
+    const digits = known.phone.replace(/\D/g, "").slice(-10);
+    if (!evidence.phones.some((p) => p.replace(/\D/g, "").endsWith(digits))) evidence.phones.push(known.phone);
+  }
+  if (known.website && !evidence.domain) evidence.domain = known.website;
 
   if (!targets.skipOsint)
     await onStep(
@@ -1856,6 +1903,20 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
     }
     if (result.additional_executives?.length && !institutionalOn) {
       result.additional_executives = result.additional_executives.filter((e) => !isInstitutionalName(e.name));
+    }
+    // ---- "Accept company main email" off: only a person's own address is kept ----
+    if ((job.targets as EnrichTargets | null)?.allowGenericEmail === false) {
+      if (result.email && isRoleMailbox(result.email)) {
+        await step(`Company mailbox ${result.email} not kept: "Accept company main email" is off for this batch`);
+        result.email = null;
+        result.email_type = "unknown";
+        result.verification_status = "Unverified";
+      }
+      if (result.additional_executives?.length) {
+        result.additional_executives = result.additional_executives.map((e) =>
+          e.email && isRoleMailbox(e.email) ? { ...e, email: null } : e,
+        );
+      }
     }
     if (institutionalOn && !result.executive_name && (result.domain || result.phone || result.email)) {
       result.executive_name = `Direction - ${cleanCompanyName(row.company_name)}`;

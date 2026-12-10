@@ -80,3 +80,16 @@ export function contactsToCsvLines(rows: ExportedContact[]): string[] {
   }
   return lines;
 }
+
+// Shared company mailboxes (info@, ventes@, comptabilite@...) as opposed to a person's own address.
+const ROLE_MAILBOX =
+  /^(info|infos|information|contact|contacts|contactez|admin|administration|sales|ventes?|service|services|serviceclient|support|bureau|reception|accueil|hello|bonjour|allo|office|comptabilite|compta|accounting|facturation|billing|invoices?|commandes?|orders?|rh|hr|emplois?|jobs|careers?|carrieres?|recrutement|marketing|communications?|general|inquiry|inquiries|team|equipe|secretariat|webmaster|noreply|no-reply|direction|gestion|clients?|clientele|customer|customers|soumissions?|estimation|estimating|achats?|purchasing|logistique|production|atelier|boutique|magasin|shop|store|reservations?|rdv|admissions?|inscriptions?|membres?|members?|dons?|media|presse|press)$/;
+
+/** True for a shared company mailbox (info@, contact@, ventes@...), false for a person's address. */
+export function isRoleMailbox(email: string | null | undefined): boolean {
+  if (!email || !email.includes("@")) return false;
+  const local = email.split("@")[0]!.toLowerCase();
+  if (ROLE_MAILBOX.test(local)) return true;
+  const first = local.split(/[._+\-\d]+/).filter(Boolean)[0] ?? "";
+  return ROLE_MAILBOX.test(first);
+}

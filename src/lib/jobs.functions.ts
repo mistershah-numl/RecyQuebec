@@ -12,7 +12,7 @@ import { collectiveScore, scoreLabel } from "./domain-authority";
 import { createServerFn } from "@tanstack/react-start";
 import { MAX_ROW_TIMEOUT_SECONDS, MIN_ROW_TIMEOUT_SECONDS, parseDurationToSeconds } from "@/lib/duration";
 import { employeeBandFromSourceRow } from "@/lib/req";
-import type { ExportedContact } from "@/lib/export-format";
+import { isRoleMailbox, type ExportedContact } from "@/lib/export-format";
 import { MAX_PARALLEL_ROWS, RUNNER_ONLINE_WINDOW_MS } from "@/lib/parallel";
 
 export const getSettings = createServerFn({ method: "GET" })
@@ -259,7 +259,7 @@ export const createJob = createServerFn({ method: "POST" })
       name: string;
       file_name: string;
       model: string;
-      targets: Record<string, boolean | number | string | string[]>;
+      targets: Record<string, unknown>;
       start_row: number;
       end_row: number;
       /** Column names of the uploaded file, preserved for exports. */
@@ -274,7 +274,7 @@ export const createJob = createServerFn({ method: "POST" })
         name: data.name.slice(0, 160),
         file_name: data.file_name.slice(0, 200),
         model: data.model,
-        targets: data.targets,
+        targets: data.targets as never,
         start_row: data.start_row,
         end_row: data.end_row,
         source_headers: (data.source_headers ?? []).slice(0, 60),
@@ -593,12 +593,14 @@ export const exportJobLogsPage = createServerFn({ method: "POST" })
 /** Export helper: every queued row of a batch (no source data), 1,000 per call. */
 export const exportJobRowsPage = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((input: { job_id: string; offset?: number }) => input)
+  .inputValidator((input: { job_id: string; offset?: number; with_source?: boolean }) => input)
   .handler(async ({ data, context }) => {
     const offset = Math.max(0, data.offset ?? 0);
-    const { data: rows, error } = await context.supabase
-      .from("job_rows")
-      .select("row_index,neq,company_name,city,postal_code,status,attempts,error,claimed_at,processed_at")
+    const base = context.supabase.from("job_rows");
+    const query = data.with_source
+      ? base.select("row_index,neq,company_name,city,postal_code,status,attempts,error,claimed_at,processed_at,source_row")
+      : base.select("row_index,neq,company_name,city,postal_code,status,attempts,error,claimed_at,processed_at");
+    const { data: rows, error } = await query
       .eq("job_id", data.job_id)
       .eq("user_id", context.userId)
       .order("row_index", { ascending: true })
@@ -606,6 +608,99 @@ export const exportJobRowsPage = createServerFn({ method: "POST" })
     if (error) throw new Error(error.message);
     const list = rows ?? [];
     return { rows: list, next_offset: list.length < 1000 ? null : offset + list.length };
+  });
+
+/**
+ * What a batch has found so far: rows by status, and per company whether an email
+ * (a person's own or a company mailbox), a phone and a website were found.
+ */
+export const jobResultStats = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((input: { job_id: string }) => input)
+  .handler(async ({ data, context }) => {
+    const sb = context.supabase;
+    const { data: job } = await sb
+      .from("batch_jobs")
+      .select("id,total_rows,targets")
+      .eq("id", data.job_id)
+      .eq("user_id", context.userId)
+      .maybeSingle();
+    if (!job) throw new Error("Batch not found");
+    const count = async (status: string) => {
+      const { count: n } = await sb
+        .from("job_rows")
+        .select("id", { count: "exact", head: true })
+        .eq("job_id", data.job_id)
+        .eq("status", status);
+      return n ?? 0;
+    };
+    const [done, failed, queued, processing] = await Promise.all([
+      count("done"),
+      count("failed"),
+      count("queued"),
+      count("processing"),
+    ]);
+    const contacts = await fetchAllRows<any>(
+      () =>
+        sb
+          .from("contacts")
+          .select("neq,company_name,city,postal_code,email,phone,domain,executive_name,verification_status")
+          .eq("job_id", data.job_id)
+          .eq("user_id", context.userId)
+          .order("id", { ascending: true }),
+      400_000,
+    );
+    type Found = { personal: boolean; generic: boolean; verified: boolean; phone: boolean; domain: boolean; person: boolean };
+    const byCompany = new Map<string, Found>();
+    for (const c of contacts) {
+      const key = c.neq ? `neq:${c.neq}` : `name:${String(c.company_name ?? "").toLowerCase()}|${c.postal_code ?? ""}|${c.city ?? ""}`;
+      const f = byCompany.get(key) ?? { personal: false, generic: false, verified: false, phone: false, domain: false, person: false };
+      if (c.email) {
+        if (isRoleMailbox(c.email)) f.generic = true;
+        else f.personal = true;
+        if (c.verification_status === "Verified" || c.verification_status === "MX Verified") f.verified = true;
+      }
+      if (c.phone) f.phone = true;
+      if (c.domain) f.domain = true;
+      if (c.executive_name && !/^Direction - /.test(String(c.executive_name))) f.person = true;
+      byCompany.set(key, f);
+    }
+    let anyEmail = 0, personal = 0, genericOnly = 0, verified = 0, phone = 0, domain = 0, person = 0, resolved = 0;
+    for (const f of byCompany.values()) {
+      if (f.personal || f.generic) anyEmail += 1;
+      if (f.personal) personal += 1;
+      else if (f.generic) genericOnly += 1;
+      if (f.verified) verified += 1;
+      if (f.phone) phone += 1;
+      if (f.domain) domain += 1;
+      if (f.person) person += 1;
+      if (f.personal || f.generic || f.phone || f.domain) resolved += 1;
+    }
+    const targets = (job.targets ?? {}) as Record<string, unknown>;
+    return {
+      rows: { total: job.total_rows ?? done + failed + queued + processing, done, failed, queued, processing },
+      companies: {
+        withResults: byCompany.size,
+        resolved,
+        notFound: Math.max(0, done - resolved),
+        anyEmail,
+        personalEmail: personal,
+        genericEmailOnly: genericOnly,
+        verifiedEmail: verified,
+        phone,
+        domain,
+        namedPerson: person,
+      },
+      contactsSaved: contacts.length,
+      upload: (targets["uploadStats"] ?? null) as null | {
+        fileLines: number;
+        duplicateLines: number;
+        companies: number;
+        skippedNoName: number;
+        inFile: { contact: number; email: number; phone: number; website: number };
+        selected: number;
+      },
+    };
   });
 
 /** Client-side pump: processes one bounded batch while the dashboard is open. */

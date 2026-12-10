@@ -508,6 +508,11 @@ export async function workerOsint(input: {
   trade_names?: string[];
   institutional_fallback?: boolean;
   sources?: Record<string, boolean>;
+  /** Contact named in the uploaded file: the worker looks for this person's own address. */
+  contact_name?: string | null;
+  contact_title?: string | null;
+  /** Website given in the uploaded file: crawled directly instead of searched for. */
+  domain?: string | null;
 }, parentSignal?: AbortSignal): Promise<WorkerOsintResult | null> {
   const base = runtimeWorker.url ?? process.env["OSINT_WORKER_URL"];
   const secret = runtimeWorker.secret ?? process.env["OSINT_WORKER_SECRET"];
@@ -1457,6 +1462,8 @@ export async function gatherEvidence(
     activity?: string | null | undefined;
     /** Active trade names / DBA from REQ, e.g. ["NETTOYEUR INDUSTRIEL PRO/MAX"]. */
     trade_names?: string[] | undefined;
+    /** What the uploaded file already says about the contact and the website. */
+    known_contact?: { name: string | null; title: string | null; website: string | null } | undefined;
   },
   options: OsintOptions = {},
 ): Promise<Evidence> {
@@ -1501,6 +1508,9 @@ export async function gatherEvidence(
     activity: company.activity ?? null,
     trade_names: company.trade_names ?? [],
     institutional_fallback: options.institutionalFallback === true,
+    contact_name: company.known_contact?.name ?? null,
+    contact_title: company.known_contact?.title ?? null,
+    domain: company.known_contact?.website ?? null,
     sources: {
       linkedin: opt.linkedin !== false,
       facebook: opt.facebook !== false,
@@ -1539,6 +1549,7 @@ export async function gatherEvidence(
     `"${company.clean_name}" site:instagram.com`,
   ];
   if (company.neq) queries.push(`"${company.neq}" ${company.clean_name}`);
+  if (company.known_contact?.name) queries.push(`"${company.known_contact.name}" "${company.clean_name}" courriel`);
   if (company.address) {
     queries.push(`"${company.address}" ${company.city ?? ""} contact courriel`);
     queries.push(`"${company.address}" "${company.postal_code ?? ""}"`);

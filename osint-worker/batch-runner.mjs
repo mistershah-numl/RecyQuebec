@@ -21950,6 +21950,315 @@ function cityFromSourceRow(src) {
 function cleanCity(raw) {
 	return raw.replace(/\s*\(.*\)\s*$/, "").trim();
 }
+// src/lib/columns.ts
+/** "Code_Postal " / "CODE POSTAL" / "code-postal" -> "code postal" (accents dropped). */
+function normHeader(raw) {
+	return String(raw ?? "").replace(/^﻿/, "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[_\-./]+/g, " ").replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim();
+}
+var EXACT = {};
+function exact(role, names) {
+	for (const n of names) EXACT[normHeader(n)] = role;
+}
+exact("neq", [
+	"neq",
+	"numero d'entreprise",
+	"numéro d'entreprise",
+	"numero entreprise",
+	"no entreprise"
+]);
+exact("company", [
+	"company",
+	"company name",
+	"nom",
+	"nom_principal",
+	"nom principal",
+	"nom de l'entreprise",
+	"entreprise",
+	"raison sociale",
+	"principal name",
+	"organisation",
+	"organization",
+	"organization name",
+	"business name",
+	"nom entreprise",
+	"nom de l'organisation",
+	"societe",
+	"société",
+	"firm",
+	"compagnie"
+]);
+exact("postal", [
+	"postal code",
+	"postal",
+	"code postal",
+	"code_postal",
+	"cp",
+	"zip",
+	"zip code",
+	"postcode",
+	"adr_code_post"
+]);
+exact("city", [
+	"city",
+	"ville",
+	"municipalite",
+	"municipalité",
+	"adr_domcl_lign2_adr",
+	"domiciliary address line 2",
+	"adr_ville",
+	"town",
+	"localite",
+	"localité"
+]);
+exact("employees", [
+	"employee count",
+	"employee count range code",
+	"employees",
+	"nb employes",
+	"nb employés",
+	"nb_empl",
+	"nb_employes",
+	"nombre d'employes",
+	"nombre d'employés",
+	"effectif",
+	"effectifs",
+	"tranche effectif",
+	"cd_nb_empl",
+	"cd_nb_employe",
+	"code nb employes",
+	"cod_intval_emplo_que",
+	"cod_intval_emploi_que",
+	"cod_intval_emplo",
+	"code intervalle emplois",
+	"code intervalle employes",
+	"intervalle emplois quebec",
+	"intervalle emplois québec",
+	"québec employee count range code",
+	"quebec employee count range code",
+	"nb_empl_total",
+	"number of employees"
+]);
+exact("address", [
+	"address",
+	"adresse",
+	"street",
+	"rue",
+	"adresse_ligne_1",
+	"adresse_1",
+	"adresse 1",
+	"adr_domcl_lign1_adr",
+	"adr_domcl",
+	"adresse_domicile",
+	"adresse_etablissement",
+	"domiciliary address line 1",
+	"adr_line1",
+	"adr_ligne1",
+	"address line 1"
+]);
+exact("activity", [
+	"desc_act_econ_assuj",
+	"desc_act_econ",
+	"description_activite",
+	"description activité",
+	"activite",
+	"activité",
+	"activite_economique",
+	"activité économique",
+	"secteur",
+	"secteur_activite",
+	"industry",
+	"domaine",
+	"description of economic activity",
+	"description_scian1",
+	"description scian",
+	"naics description",
+	"sector"
+]);
+exact("tradeNames", [
+	"autres_noms_actifs",
+	"autre_nom_actif",
+	"autre nom",
+	"autres noms",
+	"nom_assuj_lang_etrng",
+	"nom commercial",
+	"dba",
+	"trade_name",
+	"trade name",
+	"trade_names",
+	"other active names",
+	"name subject to foreign language requirements"
+]);
+exact("phone", [
+	"phone",
+	"telephone",
+	"téléphone",
+	"tel",
+	"tél",
+	"phone number",
+	"numero de telephone",
+	"adr_no_tele"
+]);
+exact("email", [
+	"email",
+	"e-mail",
+	"courriel",
+	"adresse courriel",
+	"email address",
+	"mail",
+	"contact email"
+]);
+exact("website", [
+	"website",
+	"site web",
+	"site internet",
+	"url",
+	"web",
+	"domain",
+	"domaine web",
+	"site"
+]);
+exact("contactName", [
+	"contact",
+	"contact name",
+	"nom du contact",
+	"dirigeant",
+	"executive",
+	"executive name",
+	"responsable",
+	"decision maker",
+	"president",
+	"président",
+	"owner",
+	"proprietaire",
+	"propriétaire",
+	"full name",
+	"nom complet",
+	"person",
+	"personne ressource"
+]);
+exact("contactFirst", [
+	"prenom",
+	"prénom",
+	"first name",
+	"firstname",
+	"resp_princ_prenom",
+	"contact first name"
+]);
+exact("contactLast", [
+	"nom de famille",
+	"last name",
+	"lastname",
+	"surname",
+	"resp_princ_nom",
+	"contact last name"
+]);
+exact("contactTitle", [
+	"fonction",
+	"title",
+	"job title",
+	"titre du poste",
+	"poste",
+	"position",
+	"role",
+	"resp_princ_fonction"
+]);
+var PERSON_HINT = /\b(contact|resp|responsable|dirigeant|executive|exec|manager|president|owner|proprietaire|decideur|decision|person|personne)\b/;
+/** Pattern guesses for a header no exact name matched. Order matters: first role that fits wins. */
+function guess(h) {
+	if (/\bneq\b/.test(h)) return "neq";
+	if (/e ?mail|courriel/.test(h)) return "email";
+	if (/\b(site|web|url|domaine|domain|internet)\b/.test(h)) return "website";
+	if (/\b(prenom|first ?name|given name)\b/.test(h)) return "contactFirst";
+	if (/\b(nom de famille|last ?name|surname|family name)\b/.test(h)) return "contactLast";
+	if (PERSON_HINT.test(h)) {
+		if (/\b(fonction|title|titre|poste|position|role)\b/.test(h)) return "contactTitle";
+		if (/\b(nom|name)$/.test(h)) return "contactLast";
+		if (/\b(tel|phone|telephone)\b/.test(h)) return "phone";
+		return "contactName";
+	}
+	if (/\b(fonction|job title|position|poste)\b/.test(h)) return "contactTitle";
+	if (/\b(tel|tele|phone|telephone)\b/.test(h) && !/\b(fax|corr|2)\b/.test(h)) return "phone";
+	if (/code post|postal|\bzip\b/.test(h)) return "postal";
+	if (/\b(ville|city|municipalite|town|localite)\b/.test(h)) return "city";
+	if (/\b(empl|employes?|employees?|effectifs?|staff|headcount)\b/.test(h) && !/vente|sales|revenue/.test(h)) return "employees";
+	if (/^(adr|adresse|address)\b/.test(h) && !/\b(ville|city|code|post|tele|tel|phone|corr|case|reg|2|ligne2|line2|lign2)\b/.test(h)) return "address";
+	if (/\b(scian|naics|activite|activity|secteur|sector|industr)/.test(h) && !/\bcode\b/.test(h)) return "activity";
+	if (/\b(autres? noms?|other names?|trade name|dba)\b/.test(h)) return "tradeNames";
+	if (/\b(company|entreprise|raison sociale|organisation|organization|business|societe|firm|compagnie)\b/.test(h) && !/\b(code|type|forme|form|date|size|taille|id)\b/.test(h)) return "company";
+	return null;
+}
+/**
+* Picks one column per role from the header row. Exact names win over pattern guesses,
+* and for each role the first matching column (left to right) is used.
+*/
+function detectColumns(headers) {
+	const map = {};
+	const clean = headers.map((h) => String(h ?? "").replace(/^﻿/, "").trim()).filter(Boolean);
+	for (const h of clean) {
+		const role = EXACT[normHeader(h)];
+		if (role && !map[role]) map[role] = h;
+	}
+	const taken = new Set(Object.values(map));
+	for (const h of clean) {
+		if (taken.has(h)) continue;
+		const role = guess(normHeader(h));
+		if (role && !map[role]) {
+			map[role] = h;
+			taken.add(h);
+		}
+	}
+	return map;
+}
+function cell(src, header) {
+	if (!header) return "";
+	const v = src[header];
+	if (v == null) return "";
+	const s = String(v).trim();
+	return s === "-" ? "" : s;
+}
+var HONORIFIC = /^(m|mme|mlle|mr|mrs|ms|miss|dr|me|pr)\.?$/i;
+/**
+* The contact the uploaded file already gives for this row (iCRIQ: RESP_PRINC_PRENOM +
+* RESP_PRINC_NOM, RESP_PRINC_FONCTION, ADR_NO_TELE). Any of the fields may be null.
+*/
+function knownContactFromSourceRow(src, mapIn) {
+	const map = mapIn && Object.keys(mapIn).length ? mapIn : detectColumns(Object.keys(src ?? {}));
+	const first = cell(src, map.contactFirst);
+	const last = cell(src, map.contactLast);
+	let name = cell(src, map.contactName);
+	if (!name && (first || last)) name = [first, last].filter(Boolean).join(" ");
+	name = name.replace(/\s+/g, " ").trim();
+	if (HONORIFIC.test(name) || name.length < 3 || /\d/.test(name)) name = "";
+	let title = cell(src, map.contactTitle);
+	if (HONORIFIC.test(title)) title = "";
+	const emailRaw = cell(src, map.email).toLowerCase().replace(/^mailto:/, "");
+	const email = /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/.test(emailRaw) ? emailRaw : null;
+	const phoneRaw = cell(src, map.phone);
+	const phone = phoneRaw.replace(/\D/g, "").length >= 10 ? phoneRaw : null;
+	const host = cell(src, map.website).toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").replace(/[/?#].*$/, "").trim();
+	const website = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) ? host : null;
+	return {
+		name: name || null,
+		title: title || null,
+		email,
+		phone,
+		website
+	};
+}
+/** A column's value by role, through the map (or detection when no map was stored). */
+function sourceValue(src, role, mapIn) {
+	return cell(src, (mapIn && Object.keys(mapIn).length ? mapIn : detectColumns(Object.keys(src ?? {})))[role]) || null;
+}
+// src/lib/export-format.ts
+var ROLE_MAILBOX = /^(info|infos|information|contact|contacts|contactez|admin|administration|sales|ventes?|service|services|serviceclient|support|bureau|reception|accueil|hello|bonjour|allo|office|comptabilite|compta|accounting|facturation|billing|invoices?|commandes?|orders?|rh|hr|emplois?|jobs|careers?|carrieres?|recrutement|marketing|communications?|general|inquiry|inquiries|team|equipe|secretariat|webmaster|noreply|no-reply|direction|gestion|clients?|clientele|customer|customers|soumissions?|estimation|estimating|achats?|purchasing|logistique|production|atelier|boutique|magasin|shop|store|reservations?|rdv|admissions?|inscriptions?|membres?|members?|dons?|media|presse|press)$/;
+/** True for a shared company mailbox (info@, contact@, ventes@...), false for a person's address. */
+function isRoleMailbox(email) {
+	if (!email || !email.includes("@")) return false;
+	const local = email.split("@")[0].toLowerCase();
+	if (ROLE_MAILBOX.test(local)) return true;
+	const first = local.split(/[._+\-\d]+/).filter(Boolean)[0] ?? "";
+	return ROLE_MAILBOX.test(first);
+}
 // src/lib/domain-guard.ts
 /** True when the domain is an educational institution (.edu, college, cegep, university, etc.). */
 function isEducationalDomain(d) {
@@ -23026,6 +23335,9 @@ async function gatherEvidence(company, options = {}) {
 		activity: company.activity ?? null,
 		trade_names: company.trade_names ?? [],
 		institutional_fallback: options.institutionalFallback === true,
+		contact_name: company.known_contact?.name ?? null,
+		contact_title: company.known_contact?.title ?? null,
+		domain: company.known_contact?.website ?? null,
 		sources: {
 			linkedin: opt.linkedin !== false,
 			facebook: opt.facebook !== false,
@@ -23058,6 +23370,7 @@ async function gatherEvidence(company, options = {}) {
 		`"${company.clean_name}" site:instagram.com`
 	];
 	if (company.neq) queries.push(`"${company.neq}" ${company.clean_name}`);
+	if (company.known_contact?.name) queries.push(`"${company.known_contact.name}" "${company.clean_name}" courriel`);
 	if (company.address) {
 		queries.push(`"${company.address}" ${company.city ?? ""} contact courriel`);
 		queries.push(`"${company.address}" "${company.postal_code ?? ""}"`);
@@ -24582,14 +24895,27 @@ function buildAdditionalExecutives(people, primaryName, primaryEmail, assessedEm
 	return result;
 }
 async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {}, signal) {
+	const src = rowIn.source_row ?? {};
+	const colMap = targets.columnMap ?? null;
 	const row = {
 		...rowIn,
-		city: rowIn.city ?? cityFromSourceRow(rowIn.source_row ?? {})
+		city: rowIn.city ?? cityFromSourceRow(src) ?? sourceValue(src, "city", colMap)
 	};
 	const clean = cleanCompanyName(row.company_name);
-	const inputAddress = addressFromSourceRow(row.source_row ?? {});
-	const inputActivity = activityFromSourceRow(row.source_row ?? {});
-	const inputTradeNames = tradeNamesFromSourceRow(row.source_row ?? {});
+	const inputAddress = addressFromSourceRow(src) ?? sourceValue(src, "address", colMap);
+	const inputActivity = activityFromSourceRow(src) ?? sourceValue(src, "activity", colMap);
+	let inputTradeNames = tradeNamesFromSourceRow(src);
+	if (!inputTradeNames.length) {
+		const other = sourceValue(src, "tradeNames", colMap);
+		if (other) inputTradeNames = other.split(";").map((x) => x.trim()).filter((x) => x.length > 1);
+	}
+	const known = knownContactFromSourceRow(src, colMap);
+	if (known.name || known.email || known.phone || known.website) await onStep(`From the uploaded file: ${[
+		known.name ? `contact ${known.name}${known.title ? ` (${known.title})` : ""}` : null,
+		known.email ? `email ${known.email}` : null,
+		known.phone ? `phone ${known.phone}` : null,
+		known.website ? `website ${known.website}` : null
+	].filter(Boolean).join(" · ")}`);
 	await onStep(`OSINT search started · "${clean}" · ${targets.region ?? "Canada"}${row.city ? ` · ${row.city}` : ""}`);
 	const { gatherEvidence } = await Promise.resolve().then(() => (init_osint_server(), osint_server_exports));
 	let evidence = {
@@ -24628,7 +24954,12 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 			postal_code: row.postal_code,
 			address: inputAddress ?? void 0,
 			activity: inputActivity ?? void 0,
-			trade_names: inputTradeNames
+			trade_names: inputTradeNames,
+			known_contact: known.name || known.website ? {
+				name: known.name,
+				title: known.title,
+				website: known.website
+			} : void 0
 		}, {
 			registry: targets.registry,
 			directories: targets.directories,
@@ -24648,6 +24979,24 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 	} catch (err) {
 		await onStep(`OSINT crawl error: ${err instanceof Error ? err.message : String(err)}`, "warn");
 	}
+	if (known.name) {
+		const at = evidence.people.findIndex((p) => p.name.trim().toLowerCase() === known.name.toLowerCase());
+		const entry = at >= 0 ? evidence.people.splice(at, 1)[0] : {
+			name: known.name,
+			title: known.title ?? ""
+		};
+		if (!entry.title && known.title) entry.title = known.title;
+		evidence.people.unshift(entry);
+	}
+	if (known.email && !evidence.emails.some((e) => e.toLowerCase() === known.email)) {
+		evidence.emails.unshift(known.email);
+		if (known.name && !evidence.people[0].email) evidence.people[0].email = known.email;
+	}
+	if (known.phone && targets.phone !== false) {
+		const digits = known.phone.replace(/\D/g, "").slice(-10);
+		if (!evidence.phones.some((p) => p.replace(/\D/g, "").endsWith(digits))) evidence.phones.push(known.phone);
+	}
+	if (known.website && !evidence.domain) evidence.domain = known.website;
 	if (!targets.skipOsint) await onStep(`OSINT done · ${evidence.pagesScraped} pages · domain ${evidence.domain ?? "not found"} · ${evidence.emails.length} email(s) · ${evidence.phones.length} phone(s) · ${evidence.people.length} people`, evidence.pagesScraped ? "info" : "warn");
 	if (evidence.trail.length) await onStep(`Sources: ${evidence.trail.join(" · ")}`);
 	if (evidence.socials.linkedin) await onStep(`LinkedIn: ${evidence.socials.linkedin}`);
@@ -25171,6 +25520,18 @@ async function processClaimedRow(ctx, row) {
 			result.title = null;
 		}
 		if (result.additional_executives?.length && !institutionalOn) result.additional_executives = result.additional_executives.filter((e) => !isInstitutionalName(e.name));
+		if (job.targets?.allowGenericEmail === false) {
+			if (result.email && isRoleMailbox(result.email)) {
+				await step(`Company mailbox ${result.email} not kept: "Accept company main email" is off for this batch`);
+				result.email = null;
+				result.email_type = "unknown";
+				result.verification_status = "Unverified";
+			}
+			if (result.additional_executives?.length) result.additional_executives = result.additional_executives.map((e) => e.email && isRoleMailbox(e.email) ? {
+				...e,
+				email: null
+			} : e);
+		}
 		if (institutionalOn && !result.executive_name && (result.domain || result.phone || result.email)) {
 			result.executive_name = `Direction - ${cleanCompanyName(row.company_name)}`;
 			result.title = "Direction / Contact Institutionnel";

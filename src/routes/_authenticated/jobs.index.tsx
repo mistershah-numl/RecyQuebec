@@ -2,10 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { FileSpreadsheet, Loader2, Trash2, Upload } from "lucide-react";
-import Papa from "papaparse";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import * as XLSX from "xlsx";
 
 import { AppShell } from "@/components/AppShell";
 import { BatchDownloadMenu } from "@/components/BatchDownloadMenu";
@@ -47,7 +45,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { AI_FALLBACK_THRESHOLDS, EMPLOYEE_BANDS, OSINT_SOURCES, availableModels, mapRecord, sourceHeaders, type ReqRow, type SavedAiService } from "@/lib/req";
+import { AI_FALLBACK_THRESHOLDS, EMPLOYEE_BANDS, OSINT_SOURCES, availableModels, type ReqRow, type SavedAiService } from "@/lib/req";
+import { COLUMN_ROLES, detectColumns, knownContactFromSourceRow, type ColumnMap, type ColumnRole } from "@/lib/columns";
+import { buildRows, readSpreadsheet, type LoadedSheet } from "@/lib/sheet-import";
 import { listAiServices } from "@/lib/ai-services.functions";
 import { MAX_IN_APP_PARALLEL_ROWS, PARALLEL_CHOICES } from "@/lib/parallel";
 import { RunnerPanel } from "@/components/RunnerPanel";
@@ -84,6 +84,11 @@ function JobsPage() {
   const [rows, setRows] = useState<ReqRow[]>([]);
   const [fileName, setFileName] = useState("");
   const [fileHeaders, setFileHeaders] = useState<string[]>([]);
+  // the parsed file, kept so the rows can be rebuilt when a column is reassigned
+  const sheetRef = useRef<LoadedSheet | null>(null);
+  const [columnMap, setColumnMap] = useState<ColumnMap | null>(null);
+  const [mergeRepeated, setMergeRepeated] = useState(true);
+  const [loadInfo, setLoadInfo] = useState<{ headerRow: number; sheetName: string | null; merged: number; skipped: number } | null>(null);
   const [startRow, setStartRow] = useState(0);
   const [endRow, setEndRow] = useState(0);
   const [model, setModel] = useState<string>("google/gemini-3.6-flash");
@@ -146,44 +151,66 @@ function JobsPage() {
     refetchInterval: 5000,
   });
 
+  function applyColumns(map: ColumnMap, merge: boolean, quiet = false) {
+    const sheet = sheetRef.current;
+    if (!sheet) return;
+    const { rows: built, merged, skipped } = buildRows(sheet, map, merge);
+    setColumnMap(map);
+    setRows(built);
+    setStartRow(0);
+    setEndRow(Math.min(built.length, 500));
+    setLoadInfo({ headerRow: sheet.headerRow, sheetName: sheet.sheetName, merged, skipped });
+    if (!quiet) toast.success(`${built.length.toLocaleString()} companies ready`);
+  }
+
   async function handleFile(file: File) {
     setFileName(file.name);
-    const parsed: ReqRow[] = [];
-    let headers: string[] = [];
-    if (/\.(xlsx|xls)$/i.test(file.name)) {
-      const buf = await file.arrayBuffer();
-      const wb = XLSX.read(buf, { type: "array" });
-      const sheet = wb.Sheets[wb.SheetNames[0]!]!;
-      const records = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: "" });
-      headers = sourceHeaders(records);
-      records.forEach((rec, i) => {
-        const mapped = mapRecord(rec, i);
-        if (mapped) parsed.push(mapped);
-      });
-    } else {
-      const text = await file.text();
-      const result = Papa.parse<Record<string, unknown>>(text, {
-        header: true,
-        skipEmptyLines: true,
-      });
-      headers = sourceHeaders(result.data);
-      result.data.forEach((rec, i) => {
-        const mapped = mapRecord(rec, i);
-        if (mapped) parsed.push(mapped);
-      });
-    }
-    if (parsed.length === 0) {
-      toast.error("No usable rows found. Expected columns such as NEQ, Company Name, Postal Code, City.");
+    let sheet: LoadedSheet;
+    try {
+      sheet = await readSpreadsheet(file);
+    } catch (err) {
+      toast.error(`Could not read ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
-    setRows(parsed);
-    setFileHeaders(headers);
+    if (!sheet.records.length) {
+      toast.error("No rows found in this file.");
+      return;
+    }
+    sheetRef.current = sheet;
+    const map = detectColumns(sheet.headers);
+    const { rows: built, merged, skipped } = buildRows(sheet, map, mergeRepeated);
+    if (built.length === 0) {
+      toast.error("No usable rows found. Pick the company-name column below, or check the file.");
+    }
+    setColumnMap(map);
+    setRows(built);
+    setFileHeaders(sheet.headers);
     setStartRow(0);
-    setEndRow(Math.min(parsed.length, 500));
+    setEndRow(Math.min(built.length, 500));
+    setLoadInfo({ headerRow: sheet.headerRow, sheetName: sheet.sheetName, merged, skipped });
     toast.success(
-      `${parsed.length.toLocaleString()} rows loaded from ${file.name} · ${headers.length} original column(s) preserved for export`,
+      `${built.length.toLocaleString()} companies loaded from ${file.name}` +
+        (merged ? ` · ${merged.toLocaleString()} repeated line(s) of the same company merged` : "") +
+        ` · ${sheet.headers.length} original column(s) preserved for export`,
     );
   }
+
+  /** What the file already gives, so the user sees what is left to find. */
+  const fileStats = useMemo(() => {
+    if (!columnMap || !rows.length) return null;
+    let contact = 0;
+    let email = 0;
+    let phone = 0;
+    let website = 0;
+    for (const r of rows) {
+      const k = knownContactFromSourceRow(r.source_row, columnMap);
+      if (k.name) contact += 1;
+      if (k.email) email += 1;
+      if (k.phone) phone += 1;
+      if (k.website) website += 1;
+    }
+    return { contact, email, phone, website };
+  }, [rows, columnMap]);
 
   /** Rows left after the employee-count filter — everything downstream uses these. */
   const eligibleRows = useMemo(
@@ -285,6 +312,17 @@ function JobsPage() {
           source_headers: fileHeaders,
           targets: {
             ...targets,
+            // which column holds the contact / phone / email... read again by the enricher
+            ...(columnMap ? { columnMap } : {}),
+            // shown on the batch page next to what was found
+            uploadStats: {
+              fileLines: sheetRef.current?.records.length ?? rows.length,
+              duplicateLines: loadInfo?.merged ?? 0,
+              companies: rows.length,
+              skippedNoName: loadInfo?.skipped ?? 0,
+              inFile: fileStats ?? { contact: 0, email: 0, phone: 0, website: 0 },
+              selected: slice.length,
+            },
             ...(parallelRows !== "settings" ? { parallelRows: Number(parallelRows) } : {}),
             skippedEmployeeBands: [...skipBands],
             skipUnknownEmployeeBand: skipUnknownBand,
@@ -328,7 +366,10 @@ function JobsPage() {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">1 · Upload REQ file</CardTitle>
-            <CardDescription>CSV or Excel with NEQ, Company Name, Postal Code, City.</CardDescription>
+            <CardDescription>
+              Any CSV or Excel list of companies (REQ, iCRIQ, your own sheet). A company-name column is enough; NEQ,
+              city, postal code and contact columns help when present.
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">
             <Tabs defaultValue="file">
@@ -377,6 +418,9 @@ function JobsPage() {
               <TabsContent value="manual" className="mt-4">
                 <ManualRowsEntry
                   onApply={(manualRows, headers) => {
+                    sheetRef.current = null;
+                    setColumnMap(null);
+                    setLoadInfo(null);
                     setRows(manualRows);
                     setFileHeaders(headers);
                     setFileName("Manual entry");
@@ -386,6 +430,75 @@ function JobsPage() {
                 />
               </TabsContent>
             </Tabs>
+
+            {sheetRef.current && columnMap ? (
+              <div className="space-y-3 rounded-lg border border-border p-3">
+                <div>
+                  <Label className="text-sm">Columns found in your file</Label>
+                  <p className="text-xs text-muted-foreground">
+                    Detected automatically
+                    {loadInfo && loadInfo.headerRow > 0 ? ` (header on line ${loadInfo.headerRow + 1}, text above it ignored)` : ""}
+                    {loadInfo?.sheetName ? ` · sheet "${loadInfo.sheetName}"` : ""}. Change any that are wrong. Only the
+                    company name is required; a contact name, phone, email or website already in the file is used as a
+                    starting point and the search fills in what is missing.
+                  </p>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {COLUMN_ROLES.map((role) => (
+                    <div key={role.key} className="flex items-center justify-between gap-2 text-xs">
+                      <span className={role.key === "company" ? "font-medium" : "text-muted-foreground"}>{role.label}</span>
+                      <Select
+                        value={columnMap[role.key as ColumnRole] ?? "__none"}
+                        onValueChange={(v) => {
+                          const next: ColumnMap = { ...columnMap };
+                          if (v === "__none") delete next[role.key as ColumnRole];
+                          else next[role.key as ColumnRole] = v;
+                          applyColumns(next, mergeRepeated, true);
+                        }}
+                      >
+                        <SelectTrigger className="h-7 w-44 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none">Not in file</SelectItem>
+                          {fileHeaders.map((h) => (
+                            <SelectItem key={h} value={h}>
+                              {h}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  ))}
+                </div>
+                <label className="flex items-start gap-2 text-xs">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={mergeRepeated}
+                    onCheckedChange={(v) => {
+                      setMergeRepeated(Boolean(v));
+                      applyColumns(columnMap, Boolean(v), true);
+                    }}
+                  />
+                  <span>
+                    One row per company
+                    <span className="block text-muted-foreground">
+                      Merges lines that repeat the same company (same NEQ, or same name and postal code), e.g. one line
+                      per product in iCRIQ files.
+                    </span>
+                  </span>
+                </label>
+                <p className="text-xs">
+                  {(sheetRef.current?.records.length ?? 0).toLocaleString()} lines in file ·{" "}
+                  {(loadInfo?.merged ?? 0).toLocaleString()} repeated lines of the same company
+                  {mergeRepeated ? " (merged)" : " (kept)"} · {rows.length.toLocaleString()} companies to search
+                  {loadInfo?.skipped ? ` · ${loadInfo.skipped.toLocaleString()} lines without a company name skipped` : ""}
+                  {fileStats
+                    ? ` · already in the file: ${fileStats.contact.toLocaleString()} contact names, ${fileStats.email.toLocaleString()} emails, ${fileStats.phone.toLocaleString()} phones, ${fileStats.website.toLocaleString()} websites`
+                    : ""}
+                </p>
+              </div>
+            ) : null}
 
 
             <div className="space-y-3 rounded-lg border border-border p-3">
@@ -631,9 +744,11 @@ function JobsPage() {
                     }
                   />
                   <span>
-                    Accept company main email
+                    Use the company's generic email when no executive email is found
                     <span className="block text-xs text-muted-foreground">
-                      Keeps a published info@ / contact@ mailbox when no executive email exists (never invented)
+                      On: keeps the firm's own published mailbox (info@, contact@, ventes@...) when no person's address
+                      is found. Off: only a person's own address is kept. Either way, emails are only taken from pages
+                      where they are published, never guessed (no firstname.lastname@ addresses).
                     </span>
                   </span>
                 </label>

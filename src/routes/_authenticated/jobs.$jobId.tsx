@@ -19,6 +19,7 @@ import {
   getJob,
   getJobLogs,
   getJobRecordDetail,
+  jobResultStats,
   listJobRecords,
   pumpJob,
   setJobStatus,
@@ -281,6 +282,8 @@ function JobDetail() {
           ) : null}
         </CardContent>
       </Card>
+
+      <ResultStats jobId={jobId} running={running} />
 
       {/* How many rows run at once: only while the batch still has work. */}
       {job && !FINISHED_STATUSES.has(String(job.status)) ? <RunnerPanel job={job} /> : null}
@@ -721,5 +724,84 @@ function RecordCard({
         </div>
       ) : null}
     </details>
+  );
+}
+
+
+/** Upload numbers (duplicates merged...) and what the batch has found so far. */
+function ResultStats({ jobId, running }: { jobId: string; running: boolean }) {
+  const fetchStats = useServerFn(jobResultStats);
+  const { data, isFetching, refetch } = useQuery({
+    queryKey: ["job-result-stats", jobId],
+    queryFn: () => fetchStats({ data: { job_id: jobId } }),
+    refetchInterval: running ? 30_000 : false,
+  });
+  if (!data) return null;
+  const pct = (n: number, of: number) => (of ? ` (${Math.round((n / of) * 100)}%)` : "");
+  const done = data.rows.done;
+  const up = data.upload;
+  const groups: { title: string; items: [string, string][] }[] = [];
+  if (up) {
+    groups.push({
+      title: "Uploaded file",
+      items: [
+        ["Lines in file", up.fileLines.toLocaleString()],
+        ["Repeated lines (same company)", up.duplicateLines.toLocaleString()],
+        ["Companies after removing repeats", up.companies.toLocaleString()],
+        ["Lines without a company name", up.skippedNoName.toLocaleString()],
+        ["Sent to this batch", up.selected.toLocaleString()],
+        ["Already in file: contact names", up.inFile.contact.toLocaleString()],
+        ["Already in file: emails", up.inFile.email.toLocaleString()],
+        ["Already in file: phones", up.inFile.phone.toLocaleString()],
+      ],
+    });
+  }
+  groups.push({
+    title: "Rows",
+    items: [
+      ["Total", data.rows.total.toLocaleString()],
+      ["Processed", done.toLocaleString()],
+      ["Failed", data.rows.failed.toLocaleString()],
+      ["Waiting / in progress", (data.rows.queued + data.rows.processing).toLocaleString()],
+    ],
+  });
+  const c = data.companies;
+  groups.push({
+    title: "Found (per company, of processed)",
+    items: [
+      ["Resolved (email, phone or website)", `${c.resolved.toLocaleString()}${pct(c.resolved, done)}`],
+      ["Email found", `${c.anyEmail.toLocaleString()}${pct(c.anyEmail, done)}`],
+      ["  of which a person's own email", `${c.personalEmail.toLocaleString()}${pct(c.personalEmail, done)}`],
+      ["  of which company mailbox only", `${c.genericEmailOnly.toLocaleString()}${pct(c.genericEmailOnly, done)}`],
+      ["Verified / MX-verified email", `${c.verifiedEmail.toLocaleString()}${pct(c.verifiedEmail, done)}`],
+      ["Phone found", `${c.phone.toLocaleString()}${pct(c.phone, done)}`],
+      ["Website found", `${c.domain.toLocaleString()}${pct(c.domain, done)}`],
+      ["Named person", `${c.namedPerson.toLocaleString()}${pct(c.namedPerson, done)}`],
+      ["Nothing found", `${c.notFound.toLocaleString()}${pct(c.notFound, done)}`],
+      ["Contacts saved (all rows)", data.contactsSaved.toLocaleString()],
+    ],
+  });
+  return (
+    <Card className="mt-6">
+      <CardHeader className="flex flex-row items-center justify-between space-y-0">
+        <CardTitle className="text-base">Statistics</CardTitle>
+        <Button variant="ghost" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+          {isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : "Refresh"}
+        </Button>
+      </CardHeader>
+      <CardContent className="grid gap-6 md:grid-cols-3">
+        {groups.map((g) => (
+          <div key={g.title} className="space-y-1">
+            <p className="text-sm font-medium">{g.title}</p>
+            {g.items.map(([label, value]) => (
+              <div key={label} className="flex justify-between gap-3 text-xs">
+                <span className="whitespace-pre text-muted-foreground">{label}</span>
+                <span className="font-medium tabular-nums">{value}</span>
+              </div>
+            ))}
+          </div>
+        ))}
+      </CardContent>
+    </Card>
   );
 }

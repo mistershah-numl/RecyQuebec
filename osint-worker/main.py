@@ -2289,6 +2289,8 @@ class OsintIn(BaseModel):
     activity: Optional[str] = None
     trade_names: List[str] = []
     generate_patterns: Optional[bool] = None  # web app sends False: never guess first.last@ emails
+    contact_name: Optional[str] = None  # person named in the uploaded file (iCRIQ: the president)
+    contact_title: Optional[str] = None
     sources: Dict[str, bool] = {}  # facebook / instagram / linkedin / registry / directories / domain_guess / deep_crawl
 
 
@@ -3122,10 +3124,11 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             log.append(f"Sister website {sh} (other trade name) checked" + (f": {', '.join(sorted(set(got_e))[:5])}" if got_e else ""))
         sync_state()
 
-    # address guesses from names (old behaviour, off by default)
-    skip_patterns = WORKER_EXTRAS and body.generate_patterns is False
+    # address guesses from names (old behaviour): only when a request asks for them with
+    # generate_patterns=true. The web app never does; only published addresses are returned.
+    skip_patterns = WORKER_EXTRAS and body.generate_patterns is not True
     if domain and people and skip_patterns:
-        log.append("Permutator skipped: the web app asked for no guessed emails (only emails found on pages)")
+        log.append("Permutator skipped: no guessed emails, only addresses published on pages")
     if domain and people and not skip_patterns:
         seen_emails_for_pattern = set(emails)
         for p_entry in people[:6]:
@@ -3212,6 +3215,49 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 log.append(f"{social_key}: Rejected non-matching search results")
         except Exception as e:
             log.append(f"{social_key} search failed: {e}")
+
+    # a contact named in the uploaded file: look for that person's own published address
+    known_raw = (body.contact_name or "").strip() if WORKER_EXTRAS else ""
+    known_name = clean_person_name(known_raw) if known_raw else ""
+    if known_name and is_valid_person_name(known_name):
+        k_parts = [w for w in re.split(r"[^a-z]+", deaccent(known_name)) if len(w) >= 2]
+        k_first = k_parts[0] if len(k_parts) >= 2 else ""
+        k_last = k_parts[-1] if k_parts else ""
+
+        def is_known_email(e: str) -> bool:
+            local = re.sub(r"[^a-z]", "", deaccent(e.split("@")[0]))
+            if len(k_last) >= 3 and k_last in local:
+                return (not k_first or k_first in local or local in (k_last, k_first[0] + k_last, k_last + k_first[0]))
+            # michel@anipak.ca: first name alone, only on the company's own domain
+            return bool(k_first and len(k_first) >= 4 and local == k_first and domain and e.endswith("@" + domain))
+
+        own = next((e for e in emails if is_known_email(e)), None)
+        if not own:
+            k_query = f'"{known_name}" "{domain}"' if domain else f'"{known_name}" "{clean_name}" courriel'
+            try:
+                for u in (await search(k_query, lambda h: not any(b in h for b in BAD_HOSTS)))[:3]:
+                    pg = await fetch_text(u, allow_browser=False)
+                    k_html = unmask_cloudflare_emails(pg.get("html") or "")
+                    if not k_html or is_block_page(k_html):
+                        continue
+                    k_txt = clean_html_to_markdown(k_html)
+                    found_k = [e for e in clean_emails(EMAIL_RE.findall(k_html)) if is_known_email(e) and extras_email_ok(e)]
+                    on_site = [e for e in found_k if domain and (e.endswith("@" + domain) or e.endswith("." + domain))]
+                    if on_site or (found_k and trusted_company_page(k_txt, u, company_name, body.neq, domain)):
+                        own = (on_site or found_k)[0]
+                        emails.append(own)
+                        add_raw_source(u, k_html, ["known_contact_email"], "contact from the uploaded file")
+                        break
+            except Exception as e:
+                log.append(f"Search for {known_name} failed: {e}")
+        entry = next((p for p in people if deaccent(p["name"]) == deaccent(known_name)), None)
+        if not entry:
+            entry = {"name": known_name, "title": (body.contact_title or "").strip(), "email": None}
+            people.insert(0, entry)
+        if own and not entry.get("email"):
+            entry["email"] = own
+        log.append(f"Contact from the uploaded file: {known_name}" + (f" -> {own}" if own else " (no published address of their own found)"))
+        sync_state()
 
     # nobody found yet: search for the owner / president
     if not people:

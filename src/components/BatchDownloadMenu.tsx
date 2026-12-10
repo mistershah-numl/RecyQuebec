@@ -1,5 +1,5 @@
-import { Download, FileText, Loader2, Package, Users } from "lucide-react";
-import { useState } from "react";
+import { Download, FileSpreadsheet, FileText, Loader2, Package, Table, Users } from "lucide-react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -12,9 +12,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { downloadBatch } from "@/lib/downloads";
+import { downloadResultsSheet, fillOriginalFile, type ResultsJob } from "@/lib/results-sheet";
 
 type Props = {
-  job: Parameters<typeof downloadBatch>[0] | null | undefined;
+  job: (Parameters<typeof downloadBatch>[0] & ResultsJob) | null | undefined;
   /** "icon" = compact button for lists; "full" = labelled button for page headers. */
   variant?: "icon" | "full";
 };
@@ -26,6 +27,29 @@ type Props = {
  */
 export function BatchDownloadMenu({ job, variant = "full" }: Props) {
   const [busy, setBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  async function results(file?: File) {
+    if (!job) return;
+    setBusy(true);
+    const id = toast.loading("Preparing your sheet…");
+    try {
+      if (file) {
+        const res = await fillOriginalFile(job, file, (m) => toast.loading(m, { id }));
+        toast.success(
+          `${res.lines.toLocaleString()} lines written · ${res.matched.toLocaleString()} matched to this batch · ${res.found.toLocaleString()} with an email found`,
+          { id },
+        );
+      } else {
+        const res = await downloadResultsSheet(job, (m) => toast.loading(m, { id }));
+        toast.success(`${res.rows.toLocaleString()} companies written · ${res.found.toLocaleString()} with an email found`, { id });
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Download failed.", { id });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function run(what: "logs" | "contacts" | "both") {
     if (!job) return;
@@ -73,6 +97,14 @@ export function BatchDownloadMenu({ job, variant = "full" }: Props) {
         )}
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-64">
+        <DropdownMenuLabel className="text-xs">Your sheet + findings</DropdownMenuLabel>
+        <DropdownMenuItem onSelect={() => void results()}>
+          <Table className="mr-2 h-4 w-4" /> Results sheet: every company (CSV)
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => fileRef.current?.click()}>
+          <FileSpreadsheet className="mr-2 h-4 w-4" /> Fill my original file…
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
         <DropdownMenuLabel className="text-xs">Download this batch</DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={() => void run("both")}>
@@ -85,6 +117,17 @@ export function BatchDownloadMenu({ job, variant = "full" }: Props) {
           <FileText className="mr-2 h-4 w-4" /> Full logs only (TXT)
         </DropdownMenuItem>
       </DropdownMenuContent>
+      <input
+        ref={fileRef}
+        type="file"
+        accept=".csv,.xlsx,.xls,.xlsm,.ods"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (f) void results(f);
+        }}
+      />
     </DropdownMenu>
   );
 }
