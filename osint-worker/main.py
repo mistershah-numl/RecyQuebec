@@ -2656,6 +2656,43 @@ def page_anchors_company(page_text: str, phone: Optional[str], postal: Optional[
     return False if checked else None
 
 
+def maps_title_is_company(company: str, trade_names: List[str], title: Optional[str]) -> bool:
+    """Every word of the listing name is a word of the company name ('Powerside' for
+    'Powerside div. des équipements Power Survey'), not 'Bar Dominion' for 'Coupage Dominion'."""
+    def words(x: str) -> Set[str]:
+        return {w for w in re.split(r"[^a-z0-9]+", deaccent(x or "")) if len(w) >= 3} - MAPS_LEGAL_WORDS
+    place = words(title or "")
+    return bool(place) and any(place <= words(n) for n in (company, *trade_names) if n)
+
+
+def website_not_the_company(domain: str, site_texts: List[str], body: Any,
+                            maps_anchor: Dict[str, Any]) -> Optional[str]:
+    """Why this website is not the company's own (None = keep it)."""
+    host = domain.lower().replace("www.", "")
+    if any(host == m or host.endswith("." + m) for m in MARKETPLACE_HOSTS):
+        return "a marketplace, not the company's own website"
+    text = "\n".join(site_texts)
+    if not text.strip():
+        return None  # could not be read: nothing to judge with, kept as before
+    tied = page_anchors_company(text, body.contact_phone, body.postal_code, body.address, None, city_counts=False)
+    if tied is not True and maps_anchor:
+        tied = page_anchors_company(text, maps_anchor.get("phone"), None, maps_anchor.get("address"),
+                                    None, city_counts=False) or tied
+    if tied is not False:
+        return None  # confirmed, or the file gives nothing to compare with
+    size = len(text)
+    if size < 400:
+        return f"the site is almost empty ({size} characters) - a placeholder, not a business site"
+    if len(site_texts) >= 2 or size >= 3000:
+        what = ", ".join(x for x in (
+            f"phone {body.contact_phone}" if body.contact_phone else "",
+            f"postal code {body.postal_code}" if body.postal_code else "",
+            f"street '{body.address}'" if body.address else "",
+            "the Maps listing's phone / address" if maps_anchor else "") if x)
+        return f"none of the company's details ({what}) appear on its {len(site_texts)} page(s)"
+    return None  # one short page: too little to judge, kept
+
+
 def domain_candidates(names: List[str], limit: int = 45) -> List[str]:
     """Domain guesses for every known name (pcl.com, pclconstruction.ca, obox.group...)."""
     out: List[str] = []
@@ -3049,6 +3086,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     # Google Maps: address, phone, website
     maps_query = f"{search_name} {city_str} {body.province or 'Quebec'}".strip()
     maps_result: Optional[Dict[str, Any]] = None
+    maps_anchor: Dict[str, Any] = {}  # an accepted listing whose name is only the company's words
     try:
         print(f"   [MAPS] Reconnaissance: '{maps_query}'...", flush=True)
         maps_result = await serper_places(maps_query)  # None unless Serper is set up and ticked
@@ -3086,6 +3124,11 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             maps_addr = maps_result.get("address")
             maps_phone = maps_result.get("phone")
             maps_web = maps_result.get("website")
+            if WORKER_EXTRAS and not maps_result.get("rejected") and (maps_addr or maps_phone):
+                if maps_title_is_company(company_name, input_trade_names, maps_result.get("title")) or \
+                        page_anchors_company(f"{maps_addr or ''} {maps_phone or ''}", body.contact_phone,
+                                             body.postal_code, body.address, None, city_counts=False):
+                    maps_anchor = {"phone": maps_phone, "address": maps_addr}
 
             if maps_addr and not address:
                 address = maps_addr
@@ -3507,6 +3550,8 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
 
     tier1_pages: List[str] = []
     home_html = ""
+    site_texts: List[str] = []  # text of every page read on the site, for the final website check
+    crawl_mark = (len(emails), len(phones), len(people))
 
     # crawl the site
     if domain:
@@ -3630,6 +3675,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 continue
 
             markdown_content = clean_html_to_markdown(page_html)
+            site_texts.append(markdown_content)
 
             extraction_summary = []
             emails_found = clean_emails(EMAIL_RE.findall(page_html))
@@ -3778,6 +3824,24 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 add_raw_source(u, s_html, ["sister_site", "email_regex", "phone_regex"], f"sister site:{sh}")
             log.append(f"Sister website {sh} (other trade name) checked" + (f": {', '.join(sorted(set(got_e))[:5])}" if got_e else ""))
         sync_state()
+
+    # Is this website really the company's? It must show something only this company
+    # has: the phone or postal code or street from the file, or those of a Maps listing
+    # that is this company. bar-dominion.com (a bar) for "Service de coupage Dominion",
+    # sandralemay.com for "Décor Maison Lady Sandra", etsy.com: dropped.
+    if WORKER_EXTRAS and domain and domain_source != "input":
+        off = website_not_the_company(domain, site_texts, body, maps_anchor)
+        if off:
+            log.append(f"Website {domain} rejected: {off} - its emails, phones and people were not used")
+            print(f"      [SITE] Rejected {domain}: {off}", flush=True)
+            dropped = domain
+            emails = [e for e in emails[:crawl_mark[0]] if not e.lower().endswith("@" + dropped)]
+            phones = phones[:crawl_mark[1]]
+            people = people[:crawl_mark[2]]
+            domain = None
+            sync_state()
+        elif site_texts:
+            log.append(f"Website {domain} confirmed: it shows the company's phone, postal code or street")
 
     # address guesses from names (old behaviour): only when a request asks for them with
     # generate_patterns=true. The web app never does; only published addresses are returned.
