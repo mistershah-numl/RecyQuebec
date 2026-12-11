@@ -1089,6 +1089,10 @@ NOT_PERSON_LOCAL_WORDS = {
     "sales", "orders", "returns", "retours", "wholesale", "distribution", "export", "import",
     "purchasing", "achats", "receiving", "plant", "usine", "print", "impression", "studio", "design",
     "web", "tech", "labo", "lab", "showroom", "outlet", "promo", "promotions", "events", "evenements",
+    # hiring / press / one shop: candidatures@ is not "C. Andidatures", flagshiprome@ not "F. Lagshiprome"
+    "candidature", "candidatures", "recruit", "recruiting", "recrutement", "careers", "career", "carriere",
+    "carrieres", "emploi", "emplois", "jobs", "hiring", "flagship", "media", "medias", "presse", "press",
+    "privacy", "newsletter", "boutique",
 }
 
 
@@ -1580,6 +1584,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
 
     clean_q = q or query_or_url
     results: List[str] = []
+    serper_answered = False  # Google (Serper) already gave links: the free engines are not needed
 
     # own SearXNG if SEARXNG_URL is set
     if WORKER_EXTRAS and SEARXNG_URL and _engine_allowed("searxng"):
@@ -1629,16 +1634,28 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
                 headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
             )
             found_before = len(results)
+            organic = []
             if sr.status_code == 200:
-                for it in sr.json().get("organic") or []:
+                organic = sr.json().get("organic") or []
+                for it in organic:
                     u = it.get("link") or ""
                     host = urlparse(u).netloc.lower().replace("www.", "")
                     if (u.startswith("http") and host and not any(b in host for b in BAD_HOSTS)
                             and (not link_filter or link_filter(u)) and u not in results):
                         results.append(u)
             _engine_answered("serper", sr.status_code, len(results) - found_before)
+            got = len(results) - found_before
+            if sr.status_code == 200:
+                print(f"   [SEARCH] serper (google): {clean_q[:90]!r} -> {got} link(s)"
+                      + (f" ({len(organic) - got} dropped: directories / filtered)" if len(organic) > got else ""),
+                      flush=True)
+            else:
+                print(f"   [SEARCH] serper (google): {clean_q[:90]!r} -> refused: {serper_refusal(sr)}", flush=True)
+            if got:
+                serper_answered = True
         except Exception as e:
             _engine_failed("serper", e)
+            print(f"   [SEARCH] serper (google): {clean_q[:90]!r} -> failed: {error_reason(e)}", flush=True)
 
     # Google CSE (GOOGLE_CSE_KEY + GOOGLE_CSE_CX)
     if GOOGLE_CSE_KEY and GOOGLE_CSE_CX and len(results) < 5:
@@ -1659,7 +1676,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
             pass
 
     # DuckDuckGo html
-    if len(results) < 5 and _engine_allowed("duckduckgo"):
+    if len(results) < 5 and not serper_answered and _engine_allowed("duckduckgo"):
         ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(clean_q)}"
         try:
             async with httpx.AsyncClient(
@@ -1677,7 +1694,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
             _engine_failed("duckduckgo", e)
 
     # Bing
-    if len(results) < 5 and _engine_allowed("bing"):
+    if len(results) < 5 and not serper_answered and _engine_allowed("bing"):
         bing_url = f"https://www.bing.com/search?q={quote_plus(clean_q)}&cc=CA&setlang=fr"
         try:
             async with httpx.AsyncClient(
@@ -1695,7 +1712,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
             _engine_failed("bing", e)
 
     # Yahoo
-    if len(results) < 5 and _engine_allowed("yahoo"):
+    if len(results) < 5 and not serper_answered and _engine_allowed("yahoo"):
         yahoo_url = f"https://ca.search.yahoo.com/search?p={quote_plus(clean_q)}"
         try:
             async with httpx.AsyncClient(
@@ -1718,7 +1735,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
             ("mojeek", f"https://www.mojeek.com/search?q={quote_plus(clean_q)}", "mojeek."),
             ("brave", f"https://search.brave.com/search?q={quote_plus(clean_q)}&source=web", "brave.com"),
         ):
-            if len(results) >= 5 or not _engine_allowed(engine):
+            if len(results) >= 5 or serper_answered or not _engine_allowed(engine):
                 continue
 
             def _engine_filter(href, _own=own_host, _f=link_filter):
@@ -1989,6 +2006,18 @@ _search_stats: "contextvars.ContextVar[Optional[Dict[str, Dict[str, int]]]]" = c
 _serper_on: "contextvars.ContextVar[bool]" = contextvars.ContextVar("recyc_serper_on", default=True)
 
 
+def serper_refusal(r: Any) -> str:
+    """Why Serper said no, in words (bad key, credits used up, too many requests)."""
+    try:
+        detail = str((r.json() or {}).get("message") or "")[:120]
+    except Exception:
+        detail = (getattr(r, "text", "") or "")[:120]
+    code = getattr(r, "status_code", 0)
+    why = {400: "bad request / no credits left", 401: "API key not accepted", 403: "API key not accepted or out of credits",
+           429: "too many requests (rate limit)"}.get(code, "server error" if code >= 500 else "unexpected answer")
+    return f"HTTP {code} {why}" + (f" - {detail}" if detail else "")
+
+
 async def serper_places(query: str) -> Optional[Dict[str, Any]]:
     """Google Maps listing through Serper, same shape as the browser Maps result.
     None when Serper is not set up, unticked, or has no usable listing."""
@@ -2001,11 +2030,13 @@ async def serper_places(query: str) -> Optional[Dict[str, Any]]:
             headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
         )
     except Exception as e:
-        print(f"   [MAPS] Serper places failed: {error_reason(e)}", flush=True)
+        print(f"   [SEARCH] serper places (google maps): {query[:90]!r} -> failed: {error_reason(e)}", flush=True)
         return None
     if r.status_code != 200:
-        print(f"   [MAPS] Serper places answered {r.status_code}", flush=True)
+        print(f"   [SEARCH] serper places (google maps): {query[:90]!r} -> refused: {serper_refusal(r)}", flush=True)
         return None
+    print(f"   [SEARCH] serper places (google maps): {query[:90]!r} -> "
+          f"{len(r.json().get('places') or [])} listing(s)", flush=True)
     found = []
     for p in (r.json().get("places") or [])[:5]:
         phone = p.get("phoneNumber") or ""
@@ -2057,10 +2088,56 @@ def _engine_answered(engine: str, status: int, new_links: int, html: str = "") -
         _stat(engine, "captcha")
         print(f"   [SEARCH] {engine}: {'CAPTCHA detected (' + kind + ')' if kind else 'rate limited (429)'}"
               f" - no results from this engine", flush=True)
+        _engine_refused(engine, f"CAPTCHA ({kind})" if kind else "rate limited (429)")
     elif status != 200:
         _stat(engine, "http_error")
-    elif new_links == 0:
-        _stat(engine, "empty")
+        _engine_refused(engine, HTTP_REASONS.get(status, f"HTTP error {status}"))
+    else:
+        _engine_refusals.pop(engine, None)
+        if new_links == 0:
+            _stat(engine, "empty")
+
+
+# host -> (until, why): sites that refused the browser too. For 30 minutes
+# their pages are not retried in the browser, so the per-company retries go
+# to pages that can still be read (the company's own site first of all).
+_browser_refused: Dict[str, Tuple[float, str]] = {}
+
+
+def remember_browser_refusal(host: str, why: str) -> None:
+    if host:
+        _browser_refused[host] = (time.time() + 1800, why)
+
+
+def browser_cannot_help(host: str, first_hurdle: str) -> Optional[str]:
+    """Why a browser retry would be wasted on this page (None = worth trying)."""
+    if "999" in first_hurdle or host.endswith("linkedin.com"):
+        return "LinkedIn refuses visitors who are not logged in (code 999); the browser is refused the same way"
+    if "page not found" in first_hurdle or "404" in first_hurdle:
+        return "the page does not exist; the browser would get the same answer"
+    if "file, not a page" in first_hurdle or "blocked list" in first_hurdle:
+        return first_hurdle
+    seen = _browser_refused.get(host)
+    if seen and seen[0] > time.time():
+        mins = max(1, int((time.time() - (seen[0] - 1800)) / 60))
+        return f"{host} also refused the browser {mins} min ago ({seen[1]})"
+    return None
+
+
+# engine -> refusals in a row (CAPTCHA, 403, 5xx...). Three in a row = the engine
+# does not serve this network right now: stop asking it for 10 minutes.
+_engine_refusals: Dict[str, int] = {}
+
+
+def _engine_refused(engine: str, why: str) -> None:
+    if engine in ("serper", "brave-api", "searxng"):
+        return  # keyed / own services: their refusals are logged per request, never paused
+    n = _engine_refusals.get(engine, 0) + 1
+    _engine_refusals[engine] = n
+    if n >= 3:
+        _engine_refusals[engine] = 0
+        _engine_health.setdefault(engine, {"fails": 0, "skip_until": 0})["skip_until"] = time.time() + 600
+        print(f"   [SEARCH] {engine} refused 3 searches in a row (last: {why}) - skipped for 10 min", flush=True)
 
 
 def _engine_failed(engine: str, error: Exception) -> None:
@@ -2077,8 +2154,10 @@ def _engine_failed(engine: str, error: Exception) -> None:
             print(f"   [SEARCH] {engine} cannot be reached from this network - skipped for 10 min", flush=True)
     elif isinstance(error, httpx.TimeoutException):
         _stat(engine, "timeout")
+        _engine_refused(engine, "too slow (timeout)")
     else:
         _stat(engine, "http_error")
+        _engine_refused(engine, error_reason(error))
 
 
 def search_summary(stats: Optional[Dict[str, Dict[str, int]]]) -> Optional[str]:
@@ -2858,6 +2937,8 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     input_activity = (body.activity or "").strip()
     input_trade_names = [t.strip() for t in (body.trade_names or []) if t.strip()]
     browser_budget = MAX_OSINT_BROWSER_FALLBACKS
+    own_site_retry = 1           # extra browser retry kept for the company's own website
+    browser_used_on: List[str] = []
     raw_execution_sources: List[Dict[str, Any]] = []
     domain_source = "input" if domain else ""
     sources = {k: bool(v) for k, v in (body.sources or {}).items()}
@@ -2901,17 +2982,36 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         if direct["html"]:
             return direct
         first = direct.get("hurdle") or "no usable answer"
-        if browser_budget <= 0:
-            if WORKER_EXTRAS:
-                log.append(f"PAGE FAILED {url} -> {first}; not retried in the browser "
-                           f"(browser budget for this company used up)")
-            return direct
-        browser_budget -= 1
+        nonlocal own_site_retry
+        host = urlparse(url).netloc.lower().replace("www.", "")
         if WORKER_EXTRAS:
-            log.append(f"Page not readable directly ({first}) - retrying in the browser: {url}")
+            # Do not spend a browser retry where the browser cannot do better.
+            why_not = browser_cannot_help(host, first)
+            if why_not:
+                log.append(f"PAGE FAILED {url} -> {first}; not retried in the browser ({why_not})")
+                return direct
+        if browser_budget <= 0:
+            own_site = bool(domain) and (host == domain or host.endswith("." + str(domain)))
+            if WORKER_EXTRAS and own_site and own_site_retry > 0:
+                own_site_retry -= 1  # one retry is always kept for the company's own website
+                log.append(f"Page not readable directly ({first}) - retrying in the browser "
+                           f"(retry kept for the company's own site): {url}")
+            else:
+                if WORKER_EXTRAS:
+                    log.append(f"PAGE FAILED {url} -> {first}; not retried in the browser (the "
+                               f"{MAX_OSINT_BROWSER_FALLBACKS} browser retries per company were already used on "
+                               f"{', '.join(browser_used_on) or 'other pages'}; MAX_OSINT_BROWSER_FALLBACKS in .env "
+                               f"allows up to 6, each costs a few seconds)")
+                return direct
+        else:
+            browser_budget -= 1
+            if WORKER_EXTRAS:
+                log.append(f"Page not readable directly ({first}) - retrying in the browser: {url}")
+        browser_used_on.append(host)
         rendered = await fetch_text(url, wait_ms=wait_ms, allow_browser=True)
         if WORKER_EXTRAS and is_block_page(rendered.get("html", "")):
             why = page_hurdle(0, rendered.get("html", "")) or "blocked by firewall"
+            remember_browser_refusal(host, why)
             if why.startswith("CAPTCHA"):
                 log.append(f"{why} on {url} - captcha not solved, page skipped, moving on")
             else:
@@ -2920,9 +3020,11 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         if WORKER_EXTRAS:
             kind = captcha_kind(rendered.get("html", ""))
             if kind:
+                remember_browser_refusal(host, f"CAPTCHA ({kind})")
                 log.append(f"CAPTCHA detected ({kind}) on {url} - captcha not solved, page skipped, moving on")
                 return {**rendered, "html": "", "ok": False, "blocked": True, "hurdle": f"CAPTCHA detected ({kind})"}
             if not rendered.get("html"):
+                remember_browser_refusal(host, rendered.get("hurdle") or "no usable answer")
                 log.append(f"PAGE FAILED {url} -> direct: {first}; browser: "
                            f"{rendered.get('hurdle') or 'no usable answer'}")
             elif not rendered.get("ok"):

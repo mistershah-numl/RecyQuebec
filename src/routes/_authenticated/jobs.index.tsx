@@ -108,6 +108,8 @@ function JobsPage() {
     useAiFallback: true,
     skipOsint: false,
     aiFallbackMinScore: 0,
+    // When the AI key is refused / out of credits: keep the OSINT result or not.
+    aiUnavailable: "auto" as "auto" | "save" | "skip",
 
     allowGenericEmail: true,
     countryLock: true,
@@ -898,6 +900,33 @@ function JobsPage() {
                   ? (AI_FALLBACK_THRESHOLDS.find((o) => o.value === targets.aiFallbackMinScore)?.hint ??
                     "")
                   : "AI fallback is turned off in OSINT sources — records stay OSINT-only."}
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="ai-unavailable">If the AI is unavailable (key refused / no credits)…</Label>
+              <Select
+                value={targets.aiUnavailable}
+                onValueChange={(v) =>
+                  setTargets((t) => ({ ...t, aiUnavailable: v as "auto" | "save" | "skip" }))
+                }
+                disabled={!targets.useAiFallback}
+              >
+                <SelectTrigger id="ai-unavailable" className="w-full sm:w-[320px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">Let the system decide (recommended)</SelectItem>
+                  <SelectItem value="save">Always keep the OSINT result</SelectItem>
+                  <SelectItem value="skip">Keep nothing — mark the record failed</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                {targets.aiUnavailable === "save"
+                  ? "Every record keeps what OSINT found, even without an email. Each one says whether it is ready for outreach."
+                  : targets.aiUnavailable === "skip"
+                    ? "Records that needed the AI fail at once (no retries), with a note of what OSINT found and why it was not kept."
+                    : "Keeps the OSINT result when it has an email, or a phone with a website or map listing; otherwise the record fails with a note of what was found."}
               </p>
             </div>
 

@@ -186,6 +186,7 @@ function describeTargets(targets: unknown): string[] {
     .join(", ");
   const lines = [
     `Research mode: ${mode} · AI threshold: ${Number(t["aiFallbackMinScore"] ?? 0)}/5`,
+    `If the AI is unavailable: ${({ auto: "system decides", save: "keep the OSINT result", skip: "keep nothing (row fails)" } as Record<string, string>)[String(t["aiUnavailable"] ?? "auto")] ?? "system decides"}`,
     `Targets: email=${on("email")} phone=${on("phone")} domain=${on("domain")}`,
     `OSINT sources: ${sources || "none"}`,
     `Accept company main email (published info@/contact@): ${on("allowGenericEmail")}`,

@@ -205,6 +205,39 @@ export class BlockedError extends Error {
   }
 }
 
+/**
+ * A row failure that retrying cannot fix (the AI key is rejected, no AI credits
+ * left and the batch said not to keep OSINT-only results). The row is marked
+ * failed at once instead of re-running the whole search 5 times.
+ */
+export class PermanentRowError extends Error {}
+
+/**
+ * AI providers that refused a key recently, so the next rows do not spend the
+ * live web sweep (paid search credits) and a round trip on a call that cannot
+ * work. In memory only, per process; cleared after 15 minutes.
+ */
+const aiDown = new Map<string, { until: number; reason: string }>();
+const AI_DOWN_MS = 15 * 60_000;
+
+function aiKeyId(model: string, keys: Record<string, string | null>): string {
+  const k = Object.values(keys).filter(Boolean).join("|");
+  return `${model.split("/")[0]}:${k.length}:${k.slice(-4)}`;
+}
+
+/** Why the AI call failed, in plain words, and whether trying again could help. */
+export function classifyAiError(err: unknown): { kind: "key" | "credits" | "rate" | "other"; reason: string } {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = err instanceof BlockedError ? err.status : Number((/AI error (\d{3})/.exec(msg) ?? [])[1] ?? 0);
+  if (/api key|api_key|invalid_argument|unauthori[sz]ed|permission|no ai key|key missing|invalid x-api-key/i.test(msg) || status === 401)
+    return { kind: "key", reason: "the AI key was rejected (check it in API Settings)" };
+  if (status === 402 || /quota|credit|billing|spend|insufficient|exceeded your current/i.test(msg))
+    return { kind: "credits", reason: "no AI credits left / spending limit reached" };
+  if (status === 403) return { kind: "key", reason: "the AI provider refused this key (403)" };
+  if (status === 429) return { kind: "rate", reason: "the AI provider is rate limiting (429)" };
+  return { kind: "other", reason: `the AI call failed (${msg.slice(0, 120)})` };
+}
+
 const SYSTEM_PROMPT = buildSystemPrompt(null);
 
 
@@ -330,6 +363,21 @@ const FREEMAIL = new Set([
 ]);
 
 const ROLE_LOCAL = /^(info|contact|admin|sales|support|service|ventes|bureau|reception|accueil|hello|office|comptabilite|accounting)$/i;
+
+/**
+ * Mailboxes that are real and published but the wrong door for a sales
+ * message: hiring, press, investors, legal, one shop abroad (recruit@,
+ * candidatures@, marine.media@, investor.relations@, flagshiprome@).
+ */
+const NOT_FOR_OUTREACH_WORD =
+  /^(recruit\w*|recrut\w*|careers?|carrieres?|candidatures?|cv|emplois?|jobs?|hiring|rh|hr|humanresources|ressourceshumaines|media|medias|presse|press|pr|investors?|investisseurs?|ir|privacy|confidentialite|dpo|legal|juridique|compliance|ethics|ethique|whistleblow\w*|noreply|donotreply|unsubscribe|newsletter|webmaster|flagship\w*)$/i;
+
+export function isNotForOutreach(email: string | null | undefined): boolean {
+  const local = (email?.split("@")[0] ?? "").toLowerCase();
+  if (!local) return false;
+  if (/^(no-?reply|do-?not-?reply)$/.test(local) || /^flagship/.test(local)) return true;
+  return local.split(/[._+-]/).some((t) => NOT_FOR_OUTREACH_WORD.test(t));
+}
 
 /** Generic DNS-over-HTTPS lookup with dual-provider resilience (Cloudflare + Google DNS) and retry. */
 async function dns(name: string, type: "MX" | "A" | "TXT", signal?: AbortSignal): Promise<string[]> {
@@ -637,6 +685,14 @@ export type EnrichTargets = {
    * 5 = always call AI unless OSINT is perfectly verified.
    */
   aiFallbackMinScore?: number;
+  /**
+   * What to do when the AI cannot be used (key rejected, no credits, rate limit):
+   *  "auto" (default) = keep the OSINT result when it has something usable (an email,
+   *                     or a phone with a website / map listing), otherwise fail the row;
+   *  "save" = always keep whatever OSINT found;
+   *  "skip" = never keep it: the row fails (once, without retries) with a summary.
+   */
+  aiUnavailable?: "auto" | "save" | "skip";
 
   keywords?: string;
   /** Geographic scope, e.g. "Canada" or "Québec, Canada". */
@@ -766,6 +822,7 @@ function sampleSnippets(snippets: string[], companyName: string, maxChars = 1200
 function looksPersonal(email: string, people: { name: string }[]): boolean {
   const local = (email.split("@")[0] ?? "").toLowerCase();
   if (!local || ROLE_LOCAL.test(local.replace(/[._-].*$/, ""))) return false;
+  if (isNotForOutreach(email)) return false; // marine.media@ has a first.last shape but is a press desk
   const bare = local.replace(/[^a-z]/g, "");
   for (const p of people) {
     const parts = p.name
@@ -867,6 +924,8 @@ function candidateTier(
   }
 
   const onOwn = !!domain && (mailDomain === domain.toLowerCase() || mailDomain.endsWith(`.${domain.toLowerCase()}`));
+  // Hiring / press / investor desks: kept only when nothing else is published.
+  if (isNotForOutreach(email)) return 1;
   const isPersonal = looksPersonal(email, people);
   const matchesCompany = Boolean(companyName && emailMatchesCompany(email, companyName));
   const isEdu = isEducationalDomain(mailDomain) || Boolean(companyName && isEducationalInstitution(companyName));
@@ -1123,9 +1182,20 @@ export async function enrichCompany(
         `${evidence.emails.length} email(s) · ${evidence.phones.length} phone(s) · ${evidence.people.length} people`,
       evidence.pagesScraped ? "info" : "warn",
     );
+  // "F. Lagshiprome" from flagshiprome@, "C. Andidatures" from candidatures@: a
+  // name read out of a department mailbox is not a person.
+  {
+    const before = evidence.people.length;
+    evidence.people = evidence.people.filter(
+      (p) => !(p.email && isNotForOutreach(p.email) && /^[A-Z]\.\s/.test(p.name)),
+    );
+    if (evidence.people.length < before)
+      await onStep(`Dropped ${before - evidence.people.length} "person" read out of a hiring / press mailbox name`);
+  }
   // One line per obstacle (captcha, firewall, HTTP error...), so a batch log shows what went wrong where.
-  for (const h of evidence.hurdles ?? []) {
-    await onStep(`Hurdle: ${h.replace(/^worker:\s*/, "")}`, /CAPTCHA|FAILED|Blocked|deadline/i.test(h) ? "warn" : "info");
+  // The worker reports some twice (page log + trail): each is written once.
+  for (const h of [...new Set((evidence.hurdles ?? []).map((x) => x.replace(/^worker:\s*/, "")))]) {
+    await onStep(`Hurdle: ${h}`,/CAPTCHA|FAILED|Blocked|deadline/i.test(h) ? "warn" : "info");
   }
   if (evidence.trail.length) await onStep(`Sources: ${evidence.trail.join(" · ")}`);
   if (evidence.socials.linkedin) await onStep(`LinkedIn: ${evidence.socials.linkedin}`);
@@ -1283,6 +1353,11 @@ export async function enrichCompany(
       continue;
     }
     const assessment = await assessEmail(cand.email, { ...baseCtx, origin: cand.origin }, signal);
+    if (isNotForOutreach(cand.email) && assessment.status !== "Invalid") {
+      assessment.confidence = Math.min(assessment.confidence, 2);
+      assessment.signals["not_for_outreach"] = true;
+      assessment.reasons.push("Hiring / press / investor / legal mailbox — real, but not the right door for outreach");
+    }
     assessedEmails.push({ email: cand.email, status: assessment.status, confidence: assessment.confidence, source: cand.source });
     await onStep(
       `Verifying ${cand.email} (${cand.origin}, tier ${cand.tier}) → ${assessment.status} · score ${assessment.confidence}/5 · ${assessment.reasons.join("; ")}`,
@@ -1444,8 +1519,8 @@ export async function enrichCompany(
 
 
   // ---------- STAGE 2 — AI fallback, grounded on the OSINT evidence ----------
-  if (targets.useAiFallback === false) {
-    await onStep("AI fallback disabled — returning OSINT-only result", "warn");
+  /** What OSINT alone found, as a saved record. `aiNote` = why the AI was not used. */
+  const osintOnlyResult = async (aiNote?: string): Promise<EnrichResult> => {
     const mx = evidence.domain ? await hasMx(evidence.domain, signal) : false;
     const chosenPerson = personForEmail(best?.cand.email ?? null, evidence.people, person);
     const primaryEmail = best?.cand.email ?? null;
@@ -1458,7 +1533,7 @@ export async function enrichCompany(
       targets.domain === false ? null : evidence.domain,
       phone,
     );
-
+    const baseReasons = best ? best.assessment.reasons : ["No email discovered by OSINT"];
     return {
       executive_name: chosenPerson?.name ?? null,
       title: chosenPerson?.title ?? null,
@@ -1467,14 +1542,71 @@ export async function enrichCompany(
       domain: targets.domain === false ? null : evidence.domain,
       verification_status: best ? best.assessment.status : "Unverified",
       confidence: best ? best.assessment.confidence : mx ? 1 : 0,
-      source: `OSINT only (${evidence.trail.join("; ") || "no signals"})`,
+      source: aiNote
+        ? `OSINT only — AI unavailable: ${aiNote} (${evidence.trail.join("; ") || "no signals"})`
+        : `OSINT only (${evidence.trail.join("; ") || "no signals"})`,
       email_type: best?.assessment.email_type ?? "unknown",
-      verification_details: best
-        ? { ...sourceMeta, signals: best.assessment.signals, reasons: best.assessment.reasons, alternate_emails: assessedEmails.filter((item) => item.email !== best?.cand.email && item.status !== "Invalid").slice(0, 9) }
-        : { ...sourceMeta, reasons: ["No email discovered by OSINT"] },
+      verification_details: {
+        ...sourceMeta,
+        ...(best ? { signals: best.assessment.signals } : {}),
+        reasons: aiNote ? [...baseReasons, `AI not used: ${aiNote} — this is the OSINT result alone`] : baseReasons,
+        ...(best
+          ? { alternate_emails: assessedEmails.filter((item) => item.email !== best?.cand.email && item.status !== "Invalid").slice(0, 9) }
+          : {}),
+        ...(aiNote ? { ai_unavailable: aiNote } : {}),
+      },
       additional_executives,
       ...extra,
     };
+  };
+
+  /** One line: what OSINT has for this company, for the log and a failed row's error. */
+  const osintFindings = (): string => {
+    const bits: string[] = [];
+    if (best) bits.push(`email ${best.cand.email} (${best.assessment.status} · ${best.assessment.confidence}/5)`);
+    const invalid = assessedEmails.filter((a) => a.status === "Invalid").map((a) => a.email);
+    if (!best && invalid.length) bits.push(`email ${invalid[0]} found but its domain cannot receive mail`);
+    if (evidence.domain) bits.push(`website ${evidence.domain}`);
+    if (phone) bits.push(`phone ${phone}`);
+    if (person?.name) bits.push(`executive ${person.name}${person.title ? ` (${person.title})` : ""}`);
+    if (evidence.address) bits.push(`address ${evidence.address}`);
+    if (evidence.socials.google_maps) bits.push("map listing");
+    bits.push(`${evidence.pagesScraped} page(s) read`);
+    return bits.join(" · ");
+  };
+
+  /**
+   * The AI cannot be used for this row: apply the batch's choice.
+   * Returns the record to save, or throws a PermanentRowError (no retries).
+   */
+  const aiUnavailable = async (reason: string): Promise<EnrichResult> => {
+    const policy = targets.aiUnavailable ?? "auto";
+    const found = osintFindings();
+    const usable = Boolean(best) || Boolean(phone && (evidence.domain || evidence.socials.google_maps || evidence.address));
+    if (policy === "save" || (policy === "auto" && usable)) {
+      await onStep(
+        `AI unavailable (${reason}) — keeping the OSINT result${policy === "auto" ? " (it has usable details)" : ""}: ${found}`,
+        "warn",
+      );
+      return osintOnlyResult(reason);
+    }
+    const why = !best
+      ? "no published email address that can receive mail was found"
+      : "the batch is set to keep nothing without the AI";
+    await onStep(`AI unavailable (${reason}) — record not kept. OSINT found: ${found}. Not for outreach: ${why}`, "error");
+    throw new PermanentRowError(`AI unavailable: ${reason} · OSINT found: ${found} · Not for outreach: ${why}`);
+  };
+
+  if (targets.useAiFallback === false) {
+    await onStep("AI fallback disabled — returning OSINT-only result", "warn");
+    return osintOnlyResult();
+  }
+
+  // A key that was refused a few minutes ago will be refused again: do not
+  // spend the live web sweep (paid search credits) on a call that cannot work.
+  {
+    const down = aiDown.get(aiKeyId(model, keys));
+    if (down && down.until > Date.now()) return aiUnavailable(`${down.reason} — known from an earlier record`);
   }
 
   const need = [
@@ -1581,7 +1713,20 @@ Likely own-domain shapes: ${guessBases.join(", ")} (with .ca / .com / .qc.ca).`;
       (targets.aiPrompt ? ` · your prompt "${targets.aiPromptName ?? "custom"}"` : ""),
     "warn",
   );
-  const ai = await callModel(model, keys, prompt, signal, buildSystemPrompt(targets.aiPrompt));
+  let ai: Record<string, unknown>;
+  try {
+    ai = await callModel(model, keys, prompt, signal, buildSystemPrompt(targets.aiPrompt));
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const c = classifyAiError(err);
+    // "skip" keeps the earlier behaviour for rate limits and odd errors: the
+    // batch pauses (429) or the row is retried. A refused key never fixes itself.
+    if ((targets.aiUnavailable ?? "auto") === "skip" && (err instanceof BlockedError || c.kind === "other" || c.kind === "rate"))
+      throw err;
+    if (c.kind === "key" || c.kind === "credits") aiDown.set(aiKeyId(model, keys), { until: Date.now() + AI_DOWN_MS, reason: c.reason });
+    await onStep(`AI error: ${err instanceof Error ? err.message.slice(0, 200) : String(err)} → ${c.reason}`, "error");
+    return aiUnavailable(c.reason);
+  }
   const aiText = (field: string): string | null => {
     const v = ai[field];
     return typeof v === "string" && v.trim() ? v.trim() : null;
@@ -2101,6 +2246,27 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
       result.verification_details = { ...(result.verification_details ?? {}), score_before_domain_dropped: result.confidence };
       result.confidence = 0;
     }
+    // ---- Ready for outreach? Said in words on every record ------------
+    {
+      const why: string[] = [];
+      if (!result.email) why.push("no published email address");
+      else {
+        if (result.verification_status !== "Verified" && result.verification_status !== "MX Verified")
+          why.push(`email is ${result.verification_status}`);
+        if (result.confidence < 3) why.push(`score ${result.confidence}/5 is below 3/5`);
+        if (isNotForOutreach(result.email)) why.push(`${result.email.split("@")[0]}@ is a hiring / press / investor mailbox`);
+      }
+      const aiNote = (result.verification_details as { ai_unavailable?: string } | null)?.ai_unavailable;
+      if (aiNote && why.length) why.push(`the AI could not look further (${aiNote})`);
+      const ready = why.length === 0;
+      const note = ready ? "Ready for outreach" : `Not for outreach yet: ${why.join("; ")}`;
+      result.verification_details = { ...(result.verification_details ?? {}), outreach_ready: ready, outreach_note: note };
+      if (!ready) {
+        const reasons = (result.verification_details as { reasons?: string[] }).reasons;
+        result.verification_details = { ...result.verification_details, reasons: [...(Array.isArray(reasons) ? reasons : []), note] };
+      }
+      await step(note, ready ? "success" : "warn");
+    }
     if (largeBatch && result.source && result.source.length > 1500) {
       result.source = `${result.source.slice(0, 1499)}…`; // full trail stays in the batch log
     }
@@ -2289,7 +2455,9 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
       return { valid: false, failed: false, blocked: paused };
     }
     const message = err instanceof Error ? err.message : String(err);
-    const failed = (row.attempts ?? 1) >= MAX_ROW_ATTEMPTS;
+    // Retrying cannot fix a refused AI key: fail now instead of searching 4 more times.
+    const permanent = err instanceof PermanentRowError;
+    const failed = permanent || (row.attempts ?? 1) >= MAX_ROW_ATTEMPTS;
     await writeWithRetry(() =>
       db
         .from("job_rows")
@@ -2303,7 +2471,7 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
         .eq("id", row.id),
     );
     await emit(
-      `${label} · ${message}${failed ? " · retry limit reached" : " · queued for automatic retry"}`,
+      `${label} · ${message}${permanent ? " · not retried (retrying would not change it)" : failed ? " · retry limit reached" : " · queued for automatic retry"}`,
       failed ? "error" : "warn",
     );
     return { valid: false, failed };
