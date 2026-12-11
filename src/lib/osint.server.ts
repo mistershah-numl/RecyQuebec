@@ -221,6 +221,8 @@ export type OsintOptions = {
   domainGuess?: boolean | undefined;
   /** Crawl sitemap.xml + common contact/about/team paths. */
   deepCrawl?: boolean | undefined;
+  /** Use Serper.dev (Google results + Maps places) when the worker has SERPER_API_KEY. */
+  serper?: boolean | undefined;
   /** Deprecated and ignored: email addresses are never generated from names. */
   patternEmails?: boolean | undefined;
   /** Query public company-registry mirrors (b2bhint, opencorporates…) by NEQ. */
@@ -1549,6 +1551,7 @@ export async function gatherEvidence(
     facebook: options.facebook !== false,
     domainGuess: options.domainGuess !== false,
     deepCrawl: options.deepCrawl !== false,
+    serper: options.serper !== false,
     patternEmails: options.patternEmails !== false,
     registry: options.registry !== false,
     directories: options.directories !== false,
@@ -1594,6 +1597,7 @@ export async function gatherEvidence(
       directories: opt.directories !== false,
       domain_guess: opt.domainGuess !== false,
       deep_crawl: opt.deepCrawl !== false,
+      serper: opt.serper !== false,
     },
   }, options.signal);
   if (tool) {

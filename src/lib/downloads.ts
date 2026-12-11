@@ -181,7 +181,7 @@ function describeTargets(targets: unknown): string[] {
   const t = targets as Record<string, unknown>;
   const on = (k: string, def = true) => (t[k] === undefined ? def : Boolean(t[k]));
   const mode = t["skipOsint"] ? "AI only" : on("useAiFallback") ? "OSINT first, AI when needed" : "OSINT only";
-  const sources = ["registry", "directories", "address", "linkedin", "facebook", "domainGuess", "deepCrawl", "companyStatus"]
+  const sources = ["registry", "directories", "address", "linkedin", "facebook", "domainGuess", "deepCrawl", "companyStatus", "serper"]
     .filter((k) => on(k))
     .join(", ");
   const lines = [

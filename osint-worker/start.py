@@ -181,7 +181,9 @@ if "export" in ARGS:
 # ----------------------------------------------------------------- pack command
 SHARE_FILES = ["start.py", "main.py", "worker_backup.py", "requirements.txt", "README.md", "start.sbatch"]
 SHARE_KEYS = ["NGROK_AUTHTOKEN", "NGROK_DOMAIN", "WORKER_SECRET",
-              "BRAVE_API_KEY", "GOOGLE_CSE_KEY", "GOOGLE_CSE_CX", "SEARXNG_URL"]  # never the Supabase keys
+              "BRAVE_API_KEY", "GOOGLE_CSE_KEY", "GOOGLE_CSE_CX", "SEARXNG_URL",
+              "SERPER_API_KEY", "APIFY_PROXY_PASSWORD", "APIFY_PROXY_GROUPS", "APIFY_PROXY_COUNTRY",
+              "PROXY_URL", "PROXY_SCOPE"]  # never the Supabase keys
 
 
 RUN_SH = r"""#!/usr/bin/env bash

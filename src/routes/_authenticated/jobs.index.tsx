@@ -104,6 +104,7 @@ function JobsPage() {
     domainGuess: true,
     deepCrawl: true,
     companyStatus: true,
+    serper: true,
     useAiFallback: true,
     skipOsint: false,
     aiFallbackMinScore: 0,

@@ -600,6 +600,8 @@ export type EnrichTargets = {
   facebook?: boolean;
   domainGuess?: boolean;
   deepCrawl?: boolean;
+  /** Serper.dev search, only used when the worker's .env has SERPER_API_KEY. */
+  serper?: boolean;
   /**
    * Deprecated and ignored: email addresses are never generated from names.
    * Kept so the targets of older batches still type-check.
@@ -1074,6 +1076,7 @@ export async function enrichCompany(
         facebook: targets.facebook,
         domainGuess: targets.domainGuess,
         deepCrawl: targets.deepCrawl,
+        serper: targets.serper,
         // Never guess addresses from names, whatever older batch settings say.
         patternEmails: false,
         institutionalFallback: targets.institutionalFallback === true,

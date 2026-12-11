@@ -23406,6 +23406,7 @@ async function gatherEvidence(company, options = {}) {
 		facebook: options.facebook !== false,
 		domainGuess: options.domainGuess !== false,
 		deepCrawl: options.deepCrawl !== false,
+		serper: options.serper !== false,
 		patternEmails: options.patternEmails !== false,
 		registry: options.registry !== false,
 		directories: options.directories !== false,
@@ -23443,7 +23444,8 @@ async function gatherEvidence(company, options = {}) {
 			registry: opt.registry !== false,
 			directories: opt.directories !== false,
 			domain_guess: opt.domainGuess !== false,
-			deep_crawl: opt.deepCrawl !== false
+			deep_crawl: opt.deepCrawl !== false,
+			serper: opt.serper !== false
 		}
 	}, options.signal);
 	if (tool) {
@@ -25145,6 +25147,7 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 			facebook: targets.facebook,
 			domainGuess: targets.domainGuess,
 			deepCrawl: targets.deepCrawl,
+			serper: targets.serper,
 			patternEmails: false,
 			institutionalFallback: targets.institutionalFallback === true,
 			deadlineAt: targets.deadlineAt,

@@ -30,7 +30,7 @@ from contextlib import asynccontextmanager, suppress
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urljoin, urlparse
 
 # Playwright needs the Proactor loop on Windows
 if sys.platform == "win32":
@@ -298,6 +298,7 @@ async def launch_browser(app: FastAPI):
             "--disable-gpu",
             "--disable-http2",
         ],
+        **browser_proxy_kw(),
     )
 
 
@@ -459,6 +460,7 @@ async def _render_impl(body: RenderIn):
             async with httpx.AsyncClient(
                 timeout=12,
                 follow_redirects=True,
+                **proxy_kw("search"),
                 headers={"User-Agent": UA_SEARCH, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
             ) as client:
                 r = await client.get(body.url)
@@ -834,7 +836,7 @@ async def fetch_text(url: str, wait_ms: int = 900, allow_browser: bool = True) -
     hurdle: Optional[str] = None
     try:
         async with httpx.AsyncClient(
-            timeout=8, follow_redirects=True, verify=False,
+            timeout=8, follow_redirects=True, verify=False, **proxy_kw("pages"),
             headers={"User-Agent": UA, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"},
         ) as client:
             r = await client.get(url)
@@ -853,6 +855,7 @@ async def fetch_text(url: str, wait_ms: int = 900, allow_browser: bool = True) -
                 hurdle = page_hurdle(r2.status_code, r2.text)
     except Exception as e:
         hurdle = error_reason(e)
+        proxy_check_error(e)
     if not allow_browser:
         return {"html": "", "url": url, "ok": False, "status": 0, "hurdle": hurdle or "no usable answer"}
     out = await render(RenderIn(url=url, wait_ms=wait_ms), x_worker_secret=WORKER_SECRET or None)
@@ -1599,22 +1602,43 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
     # Brave API (BRAVE_API_KEY)
     if BRAVE_API_KEY:
         try:
-            async with httpx.AsyncClient(timeout=3.5) as client:
-                br = await client.get(
-                    "https://api.search.brave.com/res/v1/web/search",
-                    params={"q": clean_q, "count": 10, "country": "ca", "search_lang": "fr"},
-                    headers={"Accept": "application/json", "X-Subscription-Token": BRAVE_API_KEY},
-                )
-                if br.status_code == 200:
-                    items = (br.json().get("web") or {}).get("results") or []
-                    for it in items:
-                        u = it.get("url")
-                        if u and u.startswith("http"):
-                            host = urlparse(u).netloc.lower().replace("www.", "")
-                            if not any(b in host for b in BAD_HOSTS) and (not link_filter or link_filter(u)) and u not in results:
-                                results.append(u)
-        except Exception:
-            pass
+            br = await search_api_request(
+                "GET", "https://api.search.brave.com/res/v1/web/search",
+                params={"q": clean_q, "count": 10, "country": "ca", "search_lang": "fr"},
+                headers={"Accept": "application/json", "X-Subscription-Token": BRAVE_API_KEY},
+            )
+            found_before = len(results)
+            if br.status_code == 200:
+                items = (br.json().get("web") or {}).get("results") or []
+                for it in items:
+                    u = it.get("url")
+                    if u and u.startswith("http"):
+                        host = urlparse(u).netloc.lower().replace("www.", "")
+                        if not any(b in host for b in BAD_HOSTS) and (not link_filter or link_filter(u)) and u not in results:
+                            results.append(u)
+            _engine_answered("brave-api", br.status_code, len(results) - found_before)
+        except Exception as e:
+            _engine_failed("brave-api", e)
+
+    # Serper.dev, Google results (SERPER_API_KEY, and the batch's Serper box ticked)
+    if WORKER_EXTRAS and SERPER_API_KEY and _serper_on.get() and len(results) < 5:
+        try:
+            sr = await search_api_request(
+                "POST", "https://google.serper.dev/search", timeout=12,
+                json={"q": clean_q, "gl": "ca", "hl": "fr", "num": 10},
+                headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
+            )
+            found_before = len(results)
+            if sr.status_code == 200:
+                for it in sr.json().get("organic") or []:
+                    u = it.get("link") or ""
+                    host = urlparse(u).netloc.lower().replace("www.", "")
+                    if (u.startswith("http") and host and not any(b in host for b in BAD_HOSTS)
+                            and (not link_filter or link_filter(u)) and u not in results):
+                        results.append(u)
+            _engine_answered("serper", sr.status_code, len(results) - found_before)
+        except Exception as e:
+            _engine_failed("serper", e)
 
     # Google CSE (GOOGLE_CSE_KEY + GOOGLE_CSE_CX)
     if GOOGLE_CSE_KEY and GOOGLE_CSE_CX and len(results) < 5:
@@ -1639,7 +1663,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
         ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(clean_q)}"
         try:
             async with httpx.AsyncClient(
-                timeout=_search_timeout(), follow_redirects=True,
+                timeout=_search_timeout(), follow_redirects=True, **proxy_kw("search"),
                 headers={"User-Agent": UA_SEARCH, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
             ) as client:
                 r = await client.get(ddg_url)
@@ -1657,7 +1681,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
         bing_url = f"https://www.bing.com/search?q={quote_plus(clean_q)}&cc=CA&setlang=fr"
         try:
             async with httpx.AsyncClient(
-                timeout=_search_timeout(), follow_redirects=True,
+                timeout=_search_timeout(), follow_redirects=True, **proxy_kw("search"),
                 headers={"User-Agent": UA, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
             ) as client:
                 r = await client.get(bing_url)
@@ -1675,7 +1699,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
         yahoo_url = f"https://ca.search.yahoo.com/search?p={quote_plus(clean_q)}"
         try:
             async with httpx.AsyncClient(
-                timeout=_search_timeout(), follow_redirects=True,
+                timeout=_search_timeout(), follow_redirects=True, **proxy_kw("search"),
                 headers={"User-Agent": UA, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
             ) as client:
                 r = await client.get(yahoo_url)
@@ -1705,7 +1729,7 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
 
             try:
                 async with httpx.AsyncClient(
-                    timeout=_search_timeout(), follow_redirects=True,
+                    timeout=_search_timeout(), follow_redirects=True, **proxy_kw("search"),
                     headers={"User-Agent": UA, "Accept-Language": "fr-CA,fr;q=0.9,en-CA;q=0.8"}
                 ) as client:
                     r = await client.get(engine_url)
@@ -1850,6 +1874,108 @@ if WORKER_EXTRAS:
     # Do not start an address in the middle of a word: "Expédition@x.ca" is not "dition@x.ca".
     EMAIL_RE = re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 SEARXNG_URL = os.environ.get("SEARXNG_URL", "").strip().rstrip("/")
+
+# --- optional paid search API and optional proxy. All empty = searching and
+# fetching work exactly as before.
+SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "").strip()   # serper.dev, Google results
+APIFY_PROXY_PASSWORD = os.environ.get("APIFY_PROXY_PASSWORD", "").strip()  # Apify Console -> Proxy
+APIFY_PROXY_GROUPS = os.environ.get("APIFY_PROXY_GROUPS", "").strip()      # e.g. RESIDENTIAL (empty = datacenter)
+APIFY_PROXY_COUNTRY = os.environ.get("APIFY_PROXY_COUNTRY", "CA").strip()
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()  # any other provider: http://user:pass@host:port
+# what goes through the proxy: search = free search engine pages only,
+# pages = also company / directory pages, all = also the browser (Google Maps, hard pages)
+PROXY_SCOPE = os.environ.get("PROXY_SCOPE", "search").strip().lower()
+_PROXY_LEVELS = {"search": 1, "pages": 2, "all": 3}
+
+
+def _make_proxy_url() -> str:
+    if PROXY_URL:
+        return PROXY_URL
+    if not APIFY_PROXY_PASSWORD:
+        return ""
+    parts = []
+    if APIFY_PROXY_GROUPS:
+        parts.append("groups-" + "+".join(g.strip() for g in APIFY_PROXY_GROUPS.replace(",", "+").split("+") if g.strip()))
+    if APIFY_PROXY_COUNTRY:
+        parts.append("country-" + APIFY_PROXY_COUNTRY.upper())
+    user = ",".join(parts) or "auto"
+    return f"http://{user}:{quote(APIFY_PROXY_PASSWORD, safe='')}@proxy.apify.com:8000"
+
+
+ACTIVE_PROXY = _make_proxy_url() if WORKER_EXTRAS else ""
+_proxy_down_until = 0.0
+_proxy_probe: Dict[str, float] = {"at": 0.0, "ok": 1.0}
+
+
+def _proxy_reachable() -> bool:
+    """Can the proxy server be reached at all? Checked at most once a minute."""
+    if time.time() - _proxy_probe["at"] < 60:
+        return bool(_proxy_probe["ok"])
+    p = urlparse(ACTIVE_PROXY)
+    try:
+        socket.create_connection((p.hostname, p.port or 8000), timeout=2).close()
+        ok = 1.0
+    except OSError:
+        ok = 0.0
+    _proxy_probe.update(at=time.time(), ok=ok)
+    return bool(ok)
+
+
+def proxy_kw(level: str) -> Dict[str, Any]:
+    """httpx client arguments for this kind of request: the proxy, or nothing."""
+    if not ACTIVE_PROXY or time.time() < _proxy_down_until:
+        return {}
+    if _PROXY_LEVELS.get(level, 99) > _PROXY_LEVELS.get(PROXY_SCOPE, 1):
+        return {}
+    return {"proxy": ACTIVE_PROXY}
+
+
+def proxy_check_error(error: Optional[Exception] = None, status: int = 0) -> None:
+    """Proxy refused or unreachable: go direct for 5 minutes, then try it again."""
+    global _proxy_down_until
+    if not ACTIVE_PROXY:
+        return
+    # a dead proxy shows up as an ordinary connect error: check the proxy itself
+    dead = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)) and not _proxy_reachable()
+    if status == 407 or isinstance(error, httpx.ProxyError) or dead:
+        if time.time() >= _proxy_down_until:
+            why = "wrong password or no proxy credit left (407)" if status == 407 else error_reason(error)
+            print(f"   [PROXY] proxy not working ({why}) - going direct for 5 min", flush=True)
+        _proxy_down_until = time.time() + 300
+
+
+def browser_proxy_kw() -> Dict[str, Any]:
+    """Chromium launch argument when PROXY_SCOPE=all."""
+    if not ACTIVE_PROXY or _PROXY_LEVELS.get(PROXY_SCOPE, 1) < _PROXY_LEVELS["all"]:
+        return {}
+    p = urlparse(ACTIVE_PROXY)
+    out: Dict[str, Any] = {"server": f"{p.scheme or 'http'}://{p.hostname}:{p.port or 8000}"}
+    if p.username:
+        out["username"] = unquote(p.username)
+    if p.password:
+        out["password"] = unquote(p.password)
+    return {"proxy": out}
+
+
+async def search_api_request(method: str, url: str, timeout: float = 3.5, **kw) -> httpx.Response:
+    """Paid search API call. If this network cannot reach the API and a proxy is
+    set, the same call is tried once through the proxy."""
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            return await client.request(method, url, **kw)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout):
+        if not ACTIVE_PROXY or time.time() < _proxy_down_until:
+            raise
+        async with httpx.AsyncClient(timeout=max(timeout, 12), proxy=ACTIVE_PROXY) as client:
+            return await client.request(method, url, **kw)
+
+
+if WORKER_EXTRAS and (BRAVE_API_KEY or SERPER_API_KEY or GOOGLE_CSE_KEY or ACTIVE_PROXY):
+    _apis = [n for n, k in (("Brave", BRAVE_API_KEY), ("Serper", SERPER_API_KEY), ("Google CSE", GOOGLE_CSE_KEY)) if k]
+    _px = ("none" if not ACTIVE_PROXY else
+           ("Apify" if not PROXY_URL else urlparse(PROXY_URL).hostname) + f", used for: {PROXY_SCOPE}")
+    print(f"   [SETUP] search APIs: {', '.join(_apis) or 'none (free engines)'} · proxy: {_px}", flush=True)
+
 COMMON_CONTACT_PATHS = ("/contact", "/contactez-nous", "/nous-joindre", "/a-propos", "/equipe", "/about", "/about-us", "/team")
 
 # --- search engine timeouts, skipping dead engines, per-company counts
@@ -1859,6 +1985,41 @@ SEARCH_TIMEOUT = max(3.5, float(os.environ.get("SEARCH_TIMEOUT_SECONDS", "8")))
 _engine_health: Dict[str, Dict[str, float]] = {}
 _search_stats: "contextvars.ContextVar[Optional[Dict[str, Dict[str, int]]]]" = contextvars.ContextVar(
     "recyc_search_stats", default=None)
+# per company: the batch's "Serper.dev search" box (on unless the batch unticks it)
+_serper_on: "contextvars.ContextVar[bool]" = contextvars.ContextVar("recyc_serper_on", default=True)
+
+
+async def serper_places(query: str) -> Optional[Dict[str, Any]]:
+    """Google Maps listing through Serper, same shape as the browser Maps result.
+    None when Serper is not set up, unticked, or has no usable listing."""
+    if not (WORKER_EXTRAS and SERPER_API_KEY and _serper_on.get()):
+        return None
+    try:
+        r = await search_api_request(
+            "POST", "https://google.serper.dev/places", timeout=12,
+            json={"q": query, "gl": "ca", "hl": "fr"},
+            headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
+        )
+    except Exception as e:
+        print(f"   [MAPS] Serper places failed: {error_reason(e)}", flush=True)
+        return None
+    if r.status_code != 200:
+        print(f"   [MAPS] Serper places answered {r.status_code}", flush=True)
+        return None
+    found = []
+    for p in (r.json().get("places") or [])[:5]:
+        phone = p.get("phoneNumber") or ""
+        res = {"title": p.get("title"), "address": p.get("address"),
+               "phone": phone if re.search(r"\d{3}.*\d{4}", phone) else None,
+               "website": p.get("website"), "via": "serper"}
+        if res["address"] or res["phone"] or res["website"]:
+            res["html"] = (f"Serper places: {res['title'] or ''} | {res['address'] or ''} | "
+                           f"{res['phone'] or ''} | {res['website'] or ''}")
+            found.append(res)
+    if not found:
+        return None
+    # first listing, plus the others so the caller can pick the one that is this company
+    return {**found[0], "candidates": found}
 
 
 def _search_timeout() -> float:
@@ -1886,6 +2047,8 @@ def _engine_allowed(engine: str) -> bool:
 def _engine_answered(engine: str, status: int, new_links: int, html: str = "") -> None:
     if not WORKER_EXTRAS:
         return
+    if status == 407:
+        proxy_check_error(status=407)
     _engine_health.pop(engine, None)
     _stat(engine, "calls")
     _stat(engine, "links", new_links)
@@ -1903,6 +2066,7 @@ def _engine_answered(engine: str, status: int, new_links: int, html: str = "") -
 def _engine_failed(engine: str, error: Exception) -> None:
     if not WORKER_EXTRAS:
         return
+    proxy_check_error(error)
     _stat(engine, "calls")
     if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
         _stat(engine, "unreachable")
@@ -2287,6 +2451,55 @@ def maps_place_matches(company: str, trade_names: List[str], place_title: Option
     return any(len(t) >= 4 and t in host_base for t in tokens)
 
 
+MAPS_LEGAL_WORDS = {"inc", "ltee", "limitee", "ltd", "limited", "corp", "corporation", "enr", "senc", "cie"}
+POSTAL_RE = re.compile(r"\b([A-Za-z]\d[A-Za-z])\s?\d[A-Za-z]\d\b")
+
+
+def maps_listing_is_company(company: str, trade_names: List[str], title: Optional[str],
+                            address: Optional[str], postal_code: Optional[str],
+                            website: Optional[str] = None, city: Optional[str] = None,
+                            known_domain: Optional[str] = None) -> Tuple[bool, str]:
+    """Strict check before a Maps listing's address / phone / website is kept:
+    the listing name and the company name must be the same words (one may have
+    fewer), and when both have a postal code the area (first 3 characters) must agree.
+    A listing at exactly the company's postal code may use the other language's name
+    (Meubles Delta / Delta Furniture) if they still share a distinctive word.
+    Businesses move: a listing with the exact company name in another postal area
+    is kept when something confirms it (same city, its website is the known domain,
+    or the website carries the company name). The second value then says so."""
+    m_in = POSTAL_RE.search(postal_code or "")
+    m_place = POSTAL_RE.search(address or "")
+    same_postal = bool(m_in and m_place and
+                       m_in.group(0).replace(" ", "").upper() == m_place.group(0).replace(" ", "").upper())
+    names = [name_tokens(n) - MAPS_LEGAL_WORDS for n in (company, *trade_names) if n]
+    same_words = True
+    if title:
+        place = name_tokens(title) - MAPS_LEGAL_WORDS
+        same_words = any(n and (n <= place or place <= n) for n in names)
+        shared_word = any(len(w) >= 4 for n in names for w in (n & place))
+        if not place or not (same_words or (same_postal and shared_word)):
+            return False, f"name '{title}' is not the company name"
+    if m_in and m_place and m_in.group(1).upper() != m_place.group(1).upper():
+        moved = f"postal code {m_place.group(0)} is not in the company's area ({m_in.group(0)})"
+        if not (title and same_words):
+            return False, moved
+        host = urlparse(website or "").netloc.lower().replace("www.", "")
+        host_base = host.split(".")[0].replace("-", "")
+        low_addr = deaccent(address or "")
+        city_words = [w for w in re.split(r"[^a-z]+", deaccent(city or "")) if len(w) >= 4 and w not in ("saint", "sainte")]
+        if host and known_domain and host == known_domain.lower().replace("www.", ""):
+            proof = f"its website is the company's known domain {host}"
+        elif host_base and any(len(t) >= 5 and t in host_base for n in names for t in n):
+            proof = f"its website {host} carries the company name"
+        elif city_words and all(w in low_addr for w in city_words):
+            proof = f"it is still in {city}"
+        else:
+            return False, moved
+        return True, (f"company has probably moved: Google Maps lists it at {address} "
+                      f"(file: {m_in.group(0)}), accepted because {proof}")
+    return True, ""
+
+
 def locality_ok(text: str, city: Optional[str]) -> bool:
     """Site mentions Quebec or the company's city."""
     if QUEBEC_SIGNAL_RE.search(text or ""):
@@ -2652,6 +2865,9 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     def src_on(name: str) -> bool:
         return not WORKER_EXTRAS or sources.get(name, True)
 
+    if WORKER_EXTRAS:
+        _serper_on.set(src_on("serper"))
+
     _company_page_check = globals()["trusted_company_page"]
 
     def trusted_company_page(text, url, company, neq, dom=None):
@@ -2733,14 +2949,36 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     maps_result: Optional[Dict[str, Any]] = None
     try:
         print(f"   [MAPS] Reconnaissance: '{maps_query}'...", flush=True)
-        maps_result = await _search_google_maps_impl(maps_query)
+        maps_result = await serper_places(maps_query)  # None unless Serper is set up and ticked
+        if maps_result:
+            for cand in maps_result.get("candidates") or [maps_result]:
+                if maps_listing_is_company(company_name, input_trade_names, cand.get("title"),
+                                           cand.get("address"), body.postal_code, cand.get("website"),
+                                           city_str, body.domain)[0]:
+                    maps_result = cand
+                    break
+            log.append(f"Google Maps (through Serper): '{maps_result.get('title')}'")
+        else:
+            maps_result = await _search_google_maps_impl(maps_query)
+        if WORKER_EXTRAS and maps_result and (maps_result.get("address") or maps_result.get("phone")
+                                             or maps_result.get("website")):
+            same, why = maps_listing_is_company(company_name, input_trade_names, maps_result.get("title"),
+                                                maps_result.get("address"), body.postal_code,
+                                                maps_result.get("website"), city_str, body.domain)
+            if same and why:
+                log.append(f"Google Maps: {why}")
+            if not same:
+                log.append(f"Google Maps listing rejected: {why} - its address, phone and website were not used")
+                print(f"      Maps listing rejected: {why}", flush=True)
+                maps_result = {**maps_result, "address": None, "phone": None, "website": None, "rejected": True}
         if WORKER_EXTRAS and maps_result:
             m_kind = captcha_kind(maps_result.get("html") or "")
             if m_kind:
                 log.append(f"Google Maps: CAPTCHA detected ({m_kind}) - captcha not solved, Maps skipped for this company")
             elif maps_result.get("error"):
                 log.append(f"Google Maps FAILED: {error_reason(maps_result['error'])}")
-            elif not (maps_result.get("address") or maps_result.get("phone") or maps_result.get("website")):
+            elif not (maps_result.get("address") or maps_result.get("phone") or maps_result.get("website")
+                      or maps_result.get("rejected")):
                 log.append("Google Maps: no business listing found for this name and city")
         if maps_result:
             maps_addr = maps_result.get("address")

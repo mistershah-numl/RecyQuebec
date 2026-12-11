@@ -179,7 +179,13 @@ database access), `batch-runner.mjs` and Node 20+. Only do this on a machine you
 **The real limit is usually the search engines.** All searches come from one IP address.
 With 20+ companies searching at once, DuckDuckGo, Bing and Yahoo start showing
 CAPTCHAs, and results get thinner. Start with 8–10, check the logs, then go higher.
-`BRAVE_API_KEY` or `GOOGLE_CSE_KEY` + `GOOGLE_CSE_CX` in `.env` help.
+`BRAVE_API_KEY`, `SERPER_API_KEY` or `GOOGLE_CSE_KEY` + `GOOGLE_CSE_CX` in `.env` help:
+when one of them returns enough links, the free engines are not asked. With
+`SERPER_API_KEY`, the Google Maps step also goes through Serper first. The batch form
+has a "Serper.dev search" box to turn it off for one batch. A proxy
+(`APIFY_PROXY_PASSWORD` or `PROXY_URL`) is also possible, see section 9. With all of
+these empty, searching works as before. Put the keys in the worker's `.env` on each
+PC, not in the web app.
 
 ## 7. Colab
 
@@ -220,6 +226,19 @@ The full per-record log of every batch is also in Supabase. Open the batch page 
 | `WORKER_EXTRAS` | `1` | `0` = exactly the previous extraction |
 | `AUTO_INSTALL` | `1` | `0` = never pip-install or download Chromium |
 | `HEADLESS` | `1` | `0` = show the browser |
+| `BRAVE_API_KEY` | empty | Brave Search API key |
+| `SERPER_API_KEY` | empty | serper.dev key (Google results and Google Maps places) |
+| `GOOGLE_CSE_KEY` / `GOOGLE_CSE_CX` | empty | Google Programmable Search key and engine id |
+| `APIFY_PROXY_PASSWORD` | empty | Apify Console → Proxy password; turns the Apify proxy on |
+| `APIFY_PROXY_GROUPS` | empty | empty = datacenter IPs, `RESIDENTIAL` = home IPs (paid per GB) |
+| `APIFY_PROXY_COUNTRY` | `CA` | country of the proxy IPs |
+| `PROXY_URL` | empty | another provider instead of Apify: `http://user:pass@host:port` |
+| `PROXY_SCOPE` | `search` | `search` = free search engine pages only, `pages` = also company sites, `all` = also the browser |
+
+If the proxy refuses (wrong password, no credit) or cannot be reached, the worker
+prints `[PROXY] proxy not working` and goes direct for 5 minutes. A paid search API
+that this network cannot reach is tried once more through the proxy. The worker
+prints one `[SETUP]` line at start with the APIs and proxy in use.
 
 ## Security
 

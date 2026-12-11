@@ -435,6 +435,7 @@ export const OSINT_SOURCES = [
   { key: "domainGuess", label: "Direct domain probing", hint: "Try name.com / name.ca when search finds no site" },
   { key: "deepCrawl", label: "Deep site crawl", hint: "sitemap.xml + /contact, /nous-joindre, /equipe pages" },
   { key: "companyStatus", label: "Legal status (active / dissolved)", hint: "Only saved when two independent registry sources agree — untick to ignore status entirely" },
+  { key: "serper", label: "Serper.dev search (paid)", hint: "Google results and Google Maps details through Serper. Only used when SERPER_API_KEY is in the worker's .env; untick to use the free search engines only" },
   { key: "useAiFallback", label: "AI fallback", hint: "Only call the AI model when OSINT finds nothing" },
 
 ] as const;
