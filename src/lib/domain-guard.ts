@@ -173,6 +173,91 @@ export function guardRow(r: GuardInput): GuardResult {
 }
 
 /**
+ * The name part of a domain without its country ending: wartsila.com -> wartsila,
+ * shop.acme.co.uk -> acme, metal-action.qc.ca -> metal-action.
+ */
+export function brandLabel(domain: string | null | undefined): string {
+  const parts = (domain ?? "").toLowerCase().trim().replace(/^www\./, "").split(".").filter(Boolean);
+  if (parts.length < 2) return parts[0] ?? "";
+  const tail2 = parts.slice(-2).join(".");
+  const secondLevel = /^(co|com|org|net|ac|gov|gouv|qc|on|bc|ab|mb|sk|ns|nb|nl|pe)\.[a-z]{2}$/.test(tail2);
+  return (secondLevel && parts.length >= 3 ? parts[parts.length - 3] : parts[parts.length - 2]) ?? "";
+}
+
+/**
+ * The same company name on another country's ending: acme.ca and acme.de, or
+ * wartsila.com and wartsila.fi. Many companies use their main (head office) domain
+ * from anywhere, so such an address counts as the company's own. Short or plain-word
+ * names (delta, metal) are left out: two different firms often share them.
+ */
+export function sameBrandDomain(a: string | null | undefined, b: string | null | undefined): boolean {
+  const x = brandLabel(a);
+  const y = brandLabel(b);
+  if (!x || x !== y || x.length < 6) return false;
+  if (isFreeMailDomain(a) || isFreeMailDomain(b)) return false;
+  return !GENERIC_BRAND_WORDS.has(x.replace(/-/g, ""));
+}
+
+const GENERIC_BRAND_WORDS = new Set([
+  "metal", "metals", "metaux", "service", "services", "groupe", "group", "canada", "quebec", "montreal",
+  "construction", "industries", "industrie", "solutions", "systems", "systemes", "technologies", "imprimerie",
+  "printing", "transport", "consulting", "conseil", "design", "studio", "global", "international", "national",
+  "general", "products", "produits", "distribution", "boutique", "garage", "atelier", "cuisine", "auto",
+]);
+
+/**
+ * Numbered companies with nothing else in the name: "9123-4567 Québec inc.",
+ * "3588718 Canada inc.". "EMPRESS DIV. DE 3588718 CANADA" has a real name and is not one.
+ */
+export function isNumberedCompanyName(name: string | null | undefined): boolean {
+  const words = (name ?? "")
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(" ")
+    .filter((w) => w && !/^(inc|ltee|ltd|limitee|limited|corp|corporation|cie|compagnie|enr|senc|sencrl|les|la|le|the)$/.test(w));
+  if (!words.length) return false;
+  const digits = words.filter((w) => /^\d+$/.test(w)).join("").length;
+  return digits >= 6 && words.every((w) => /^\d+$/.test(w) || w === "quebec" || w === "canada");
+}
+
+/**
+ * Websites of chains and franchise networks. A local franchise or branch listed on
+ * Google Maps often points to the head office site, which is not this company's own.
+ */
+const CHAIN_BRANDS = new Set([
+  // restaurants & cafés
+  "subway", "timhortons", "mcdonalds", "starbucks", "pizzahut", "dominos", "aw", "burgerking", "wendys",
+  "kfc", "sthubert", "benny", "bennyetco", "lacage", "boston", "valentine", "ashtonquebec", "chezcora",
+  "cora", "lafromagerie", "pizzapizza", "littlecaesars", "dairyqueen", "tacobell", "secondcup", "presse-cafe",
+  "vanhoutte", "baton-rouge", "scores", "mikes", "eggspectation", "sushishop", "thai-express", "manchu-wok",
+  // pharmacies, groceries, convenience
+  "jeancoutu", "uniprix", "familiprix", "pharmaprix", "shoppersdrugmart", "proxim", "brunet", "iga", "metro",
+  "provigo", "maxi", "superc", "loblaws", "sobeys", "couche-tard", "couchetard", "circlek", "bonisoir",
+  "voisin", "petro-canada", "petrocanada", "shell", "esso", "ultramar", "irving", "harnois", "sonic",
+  // hardware & retail
+  "homehardware", "bmr", "canac", "patrickmorin", "reno-depot", "renodepot", "lowes", "dollarama",
+  "simons", "sail", "sportsexperts", "bureauengros", "staples", "lacordee", "ikea", "leon", "brault-martineau",
+  "braultetmartineau", "tanguay", "linen-chest", "structube", "bouclair",
+  // real estate, insurance, banks, services
+  "remax", "remax-quebec", "royallepage", "sutton", "viacapitale", "kw", "kellerwilliams", "proprio-direct",
+  "desjardins", "rbc", "bnc", "td", "scotiabank", "bmo", "cibc", "banquelaurentienne", "intact",
+  "lacapitale", "ssq", "beneva", "laurentides", "canadapost", "postescanada", "purolator", "ups", "fedex",
+  "hrblock", "jacksonhewitt", "midas", "speedy", "monsieurmuffler", "uniroyal", "kalitire", "point-s",
+  "mrlube", "jiffylube", "valvoline", "goodlife", "energiecardio", "orangetheory", "firstchoice",
+  // hotels
+  "marriott", "hilton", "ihg", "choicehotels", "bestwestern", "wyndhamhotels", "hyatt", "accor",
+]);
+
+/** True when the site belongs to a known chain and the company's own name does not carry that brand. */
+export function isChainSiteForOther(domain: string | null | undefined, names: string[]): boolean {
+  const label = brandLabel(domain);
+  if (!label || !CHAIN_BRANDS.has(label)) return false;
+  return !names.some((n) => n && domainResemblesName(label, n));
+}
+
+/**
  * Cross-row rule: a website already saved for another company is kept when
  * either company's name resembles it, or both share a phone (same owner /
  * franchise). Otherwise it is generic noise and dropped.

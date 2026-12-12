@@ -22415,6 +22415,44 @@ function guardRow(r) {
 	};
 }
 /**
+* The name part of a domain without its country ending: wartsila.com -> wartsila,
+* shop.acme.co.uk -> acme, metal-action.qc.ca -> metal-action.
+*/
+function brandLabel(domain) {
+	const parts = (domain ?? "").toLowerCase().trim().replace(/^www\./, "").split(".").filter(Boolean);
+	if (parts.length < 2) return parts[0] ?? "";
+	const tail2 = parts.slice(-2).join(".");
+	return (/^(co|com|org|net|ac|gov|gouv|qc|on|bc|ab|mb|sk|ns|nb|nl|pe)\.[a-z]{2}$/.test(tail2) && parts.length >= 3 ? parts[parts.length - 3] : parts[parts.length - 2]) ?? "";
+}
+/**
+* The same company name on another country's ending: acme.ca and acme.de, or
+* wartsila.com and wartsila.fi. Many companies use their main (head office) domain
+* from anywhere, so such an address counts as the company's own. Short or plain-word
+* names (delta, metal) are left out: two different firms often share them.
+*/
+function sameBrandDomain(a, b) {
+	const x = brandLabel(a);
+	const y = brandLabel(b);
+	if (!x || x !== y || x.length < 6) return false;
+	if (isFreeMailDomain(a) || isFreeMailDomain(b)) return false;
+	return !GENERIC_BRAND_WORDS.has(x.replace(/-/g, ""));
+}
+/**
+* Numbered companies with nothing else in the name: "9123-4567 Québec inc.",
+* "3588718 Canada inc.". "EMPRESS DIV. DE 3588718 CANADA" has a real name and is not one.
+*/
+function isNumberedCompanyName(name) {
+	const words = (name ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").split(" ").filter((w) => w && !/^(inc|ltee|ltd|limitee|limited|corp|corporation|cie|compagnie|enr|senc|sencrl|les|la|le|the)$/.test(w));
+	if (!words.length) return false;
+	return words.filter((w) => /^\d+$/.test(w)).join("").length >= 6 && words.every((w) => /^\d+$/.test(w) || w === "quebec" || w === "canada");
+}
+/** True when the site belongs to a known chain and the company's own name does not carry that brand. */
+function isChainSiteForOther(domain, names) {
+	const label = brandLabel(domain);
+	if (!label || !CHAIN_BRANDS.has(label)) return false;
+	return !names.some((n) => n && domainResemblesName(label, n));
+}
+/**
 * Cross-row rule: a website already saved for another company is kept when
 * either company's name resembles it, or both share a phone (same owner /
 * franchise). Otherwise it is generic noise and dropped.
@@ -22424,7 +22462,7 @@ function sharedDomainAllowed(domain, thisName, others, thisPhone) {
 	const digits = (p) => (p ?? "").replace(/\D/g, "").slice(-10);
 	return others.some((o) => domainResemblesName(domain, o.company_name) || thisPhone && digits(o.phone) === digits(thisPhone));
 }
-var FREE_MAIL, BLOCKED_SITES, STOP, QUEBEC_EDU_DOMAINS, isFreeMailDomain, isBlockedSite;
+var FREE_MAIL, BLOCKED_SITES, STOP, QUEBEC_EDU_DOMAINS, isFreeMailDomain, isBlockedSite, GENERIC_BRAND_WORDS, CHAIN_BRANDS;
 var init_domain_guard = __esmMin((() => {
 	FREE_MAIL = /^(gmail|googlemail|hotmail|outlook|live|msn|yahoo|ymail|aol|icloud|me|mac|videotron|sympatico|bell|globetrotter|cgocable|cogeco|telus|shaw|rogers|videotron\.qc|qc\.aira|proton|protonmail|gmx|mail|zoho|yandex|laposte|orange|free|sfr|wanadoo)\.[a-z.]+$/i;
 	BLOCKED_SITES = /(^|\.)(lightinthebox|miniinthebox|aliexpress|alibaba|temu|shein|wish|dhgate|ebay|etsy|walmart|bestbuy|costco|homedepot|rona|canadiantire|amazon|wayfair|overstock|target|newegg|zuoyebang|baidu|qq|163|weibo|taobao|tmall|jd|rakuten|kijiji|craigslist|marketplace|shopify|myshopify|wix|wixsite|wixpress|squarespace|weebly|godaddy|wordpress|blogspot|medium|pinterest|reddit|quora|wikipedia|britannica|ancestry|zonebourse|familysearch|thefreedictionary|youtube|facebook|instagram|linkedin|twitter|x|tiktok|google|bing|yahoo|duckduckgo|yelp|pagesjaunes|yellowpages|canada411|411|indeed|glassdoor|zoominfo|opencorporates|b2bhint|can1business|opengovca|dnb|bbb|cylex|tripadvisor|sentry|cloudflare|lapresse|ledevoir|journaldemontreal|radio-canada|cbc|ctvnews|globalnews)\.[a-z.]+$|(^|\.)(quebec\.ca|gouv\.qc\.ca|gc\.ca|canada\.ca)$|\.(gov|gouv\.fr|cn|ru)$|\.gov\.[a-z.]+$|\.(sc|ny|tx)\.us$/i;
@@ -22506,6 +22544,178 @@ var init_domain_guard = __esmMin((() => {
 		if (isEducationalDomain(lower)) return false;
 		return BLOCKED_SITES.test(lower);
 	};
+	GENERIC_BRAND_WORDS = /* @__PURE__ */ new Set([
+		"metal",
+		"metals",
+		"metaux",
+		"service",
+		"services",
+		"groupe",
+		"group",
+		"canada",
+		"quebec",
+		"montreal",
+		"construction",
+		"industries",
+		"industrie",
+		"solutions",
+		"systems",
+		"systemes",
+		"technologies",
+		"imprimerie",
+		"printing",
+		"transport",
+		"consulting",
+		"conseil",
+		"design",
+		"studio",
+		"global",
+		"international",
+		"national",
+		"general",
+		"products",
+		"produits",
+		"distribution",
+		"boutique",
+		"garage",
+		"atelier",
+		"cuisine",
+		"auto"
+	]);
+	CHAIN_BRANDS = /* @__PURE__ */ new Set([
+		"subway",
+		"timhortons",
+		"mcdonalds",
+		"starbucks",
+		"pizzahut",
+		"dominos",
+		"aw",
+		"burgerking",
+		"wendys",
+		"kfc",
+		"sthubert",
+		"benny",
+		"bennyetco",
+		"lacage",
+		"boston",
+		"valentine",
+		"ashtonquebec",
+		"chezcora",
+		"cora",
+		"lafromagerie",
+		"pizzapizza",
+		"littlecaesars",
+		"dairyqueen",
+		"tacobell",
+		"secondcup",
+		"presse-cafe",
+		"vanhoutte",
+		"baton-rouge",
+		"scores",
+		"mikes",
+		"eggspectation",
+		"sushishop",
+		"thai-express",
+		"manchu-wok",
+		"jeancoutu",
+		"uniprix",
+		"familiprix",
+		"pharmaprix",
+		"shoppersdrugmart",
+		"proxim",
+		"brunet",
+		"iga",
+		"metro",
+		"provigo",
+		"maxi",
+		"superc",
+		"loblaws",
+		"sobeys",
+		"couche-tard",
+		"couchetard",
+		"circlek",
+		"bonisoir",
+		"voisin",
+		"petro-canada",
+		"petrocanada",
+		"shell",
+		"esso",
+		"ultramar",
+		"irving",
+		"harnois",
+		"sonic",
+		"homehardware",
+		"bmr",
+		"canac",
+		"patrickmorin",
+		"reno-depot",
+		"renodepot",
+		"lowes",
+		"dollarama",
+		"simons",
+		"sail",
+		"sportsexperts",
+		"bureauengros",
+		"staples",
+		"lacordee",
+		"ikea",
+		"leon",
+		"brault-martineau",
+		"braultetmartineau",
+		"tanguay",
+		"linen-chest",
+		"structube",
+		"bouclair",
+		"remax",
+		"remax-quebec",
+		"royallepage",
+		"sutton",
+		"viacapitale",
+		"kw",
+		"kellerwilliams",
+		"proprio-direct",
+		"desjardins",
+		"rbc",
+		"bnc",
+		"td",
+		"scotiabank",
+		"bmo",
+		"cibc",
+		"banquelaurentienne",
+		"intact",
+		"lacapitale",
+		"ssq",
+		"beneva",
+		"laurentides",
+		"canadapost",
+		"postescanada",
+		"purolator",
+		"ups",
+		"fedex",
+		"hrblock",
+		"jacksonhewitt",
+		"midas",
+		"speedy",
+		"monsieurmuffler",
+		"uniroyal",
+		"kalitire",
+		"point-s",
+		"mrlube",
+		"jiffylube",
+		"valvoline",
+		"goodlife",
+		"energiecardio",
+		"orangetheory",
+		"firstchoice",
+		"marriott",
+		"hilton",
+		"ihg",
+		"choicehotels",
+		"bestwestern",
+		"wyndhamhotels",
+		"hyatt",
+		"accor"
+	]);
 }));
 // src/lib/osint.server.ts
 var osint_server_exports = /* @__PURE__ */ __exportAll({
@@ -23445,7 +23655,8 @@ async function gatherEvidence(company, options = {}) {
 			directories: opt.directories !== false,
 			domain_guess: opt.domainGuess !== false,
 			deep_crawl: opt.deepCrawl !== false,
-			serper: opt.serper !== false
+			serper: opt.serper !== false,
+			credit_saver: options.creditSaver === true
 		}
 	}, options.signal);
 	if (tool) {
@@ -23475,10 +23686,13 @@ async function gatherEvidence(company, options = {}) {
 		queries.push(`"${company.address}" ${company.city ?? ""} contact courriel`);
 		queries.push(`"${company.address}" "${company.postal_code ?? ""}"`);
 	}
-	const results = opt.web ? await Promise.all(queries.map((q) => webSearch(q))) : [];
+	const serperLinks = Number(/serper: \d+ searches, (\d+) links/.exec(tool?.searchSummary ?? "")?.[1] ?? 0);
+	const freeSearch = opt.web && !(serperLinks > 0);
+	const results = freeSearch ? await Promise.all(queries.map((q) => webSearch(q))) : [];
 	const links = Array.from(new Set(results.flatMap((r) => r.links)));
 	const snippets = results.flatMap((r) => r.snippets);
-	if (opt.web) trail.push(`web search: ${links.length} links, ${snippets.length} snippets`);
+	if (freeSearch) trail.push(`web search: ${links.length} links, ${snippets.length} snippets`);
+	else if (opt.web) trail.push(`web search: free engines skipped (Serper answered with ${serperLinks} links)`);
 	let address = null;
 	let registryUrl = null;
 	let registryName = null;
@@ -24837,9 +25051,12 @@ async function assessEmail(email, ctx, signal) {
 	signals["freemail"] = freemail;
 	signals["educational"] = isEdu;
 	signals["role_account"] = role;
-	const onCompanyDomain = Boolean(ctx.companyDomain && (domain === ctx.companyDomain.toLowerCase() || domain.endsWith(`.${ctx.companyDomain.toLowerCase()}`)));
+	const exactCompanyDomain = Boolean(ctx.companyDomain && (domain === ctx.companyDomain.toLowerCase() || domain.endsWith(`.${ctx.companyDomain.toLowerCase()}`)));
+	const siblingDomain = !exactCompanyDomain && sameBrandDomain(domain, ctx.companyDomain);
+	const onCompanyDomain = exactCompanyDomain || siblingDomain;
 	signals["on_company_domain"] = onCompanyDomain;
-	if (onCompanyDomain) reasons.push("Address is on the company's own web domain");
+	if (exactCompanyDomain) reasons.push("Address is on the company's own web domain");
+	if (siblingDomain) reasons.push(`Address is on ${domain}, the same company name as its site ${ctx.companyDomain} (another country's ending)`);
 	if (isEdu) reasons.push("Institutional / educational domain (.edu, university, college, school)");
 	const offDomain = Boolean(ctx.companyDomain && !onCompanyDomain && !freemail && !isEdu);
 	signals["off_domain"] = offDomain;
@@ -25078,7 +25295,7 @@ function candidateTier(email, origin, domain, people, companyName) {
 	at[0]?.toLowerCase();
 	const mailDomain = at[1]?.toLowerCase() ?? "";
 	if (!isFreeMailDomain(mailDomain) && !isEducationalDomain(mailDomain) && isBlockedSite(mailDomain)) return -1;
-	const onOwn = !!domain && (mailDomain === domain.toLowerCase() || mailDomain.endsWith(`.${domain.toLowerCase()}`));
+	const onOwn = !!domain && (mailDomain === domain.toLowerCase() || mailDomain.endsWith(`.${domain.toLowerCase()}`) || sameBrandDomain(mailDomain, domain));
 	if (isNotForOutreach(email)) return 1;
 	const isPersonal = looksPersonal(email, people);
 	const matchesCompany = Boolean(companyName && emailMatchesCompany(email, companyName));
@@ -25194,7 +25411,9 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 		sourceUrls: [],
 		rawExecutionSources: []
 	};
-	if (targets.skipOsint) await onStep("AI-only mode — skipping OSINT crawling, asking the AI agent directly", "warn");
+	const skippedNumbered = targets.skipNumbered === true && !targets.skipOsint && isNumberedCompanyName(row.company_name) && !inputTradeNames.length && !known.website && !known.email;
+	if (skippedNumbered) await onStep(`Skipped: "${row.company_name}" is a numbered company with no trade name in the file, so there is no name to search for (batch option "Skip numbered companies")`, "warn");
+	else if (targets.skipOsint) await onStep("AI-only mode — skipping OSINT crawling, asking the AI agent directly", "warn");
 	else try {
 		evidence = await gatherEvidence({
 			company_name: row.company_name,
@@ -25227,6 +25446,7 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 			countryLock: targets.countryLock,
 			customSites: targets.customSites,
 			allowGenericEmail: targets.allowGenericEmail,
+			creditSaver: targets.creditSaver === true,
 			signal
 		});
 	} catch (err) {
@@ -25252,7 +25472,23 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 		evidence.phones = [filePhone, ...evidence.phones.filter((_, i) => i !== same)];
 	}
 	if (known.website && !evidence.domain) evidence.domain = known.website;
-	if (!targets.skipOsint) await onStep(`OSINT done · ${evidence.pagesScraped} pages · domain ${evidence.domain ?? "not found"} · ${evidence.emails.length} email(s) · ${evidence.phones.length} phone(s) · ${evidence.people.length} people`, evidence.pagesScraped ? "info" : "warn");
+	if (targets.chainGuard === true && evidence.domain && evidence.domain !== known.website && isChainSiteForOther(evidence.domain, [
+		row.company_name,
+		clean,
+		...inputTradeNames
+	])) {
+		const chain = evidence.domain;
+		const onChain = (e) => {
+			const d = (e.split("@")[1] ?? "").toLowerCase();
+			return d === chain || d.endsWith(`.${chain}`) || sameBrandDomain(d, chain);
+		};
+		const dropped = evidence.emails.filter(onChain);
+		evidence.emails = evidence.emails.filter((e) => !onChain(e));
+		for (const p of evidence.people) if (p.email && onChain(p.email)) p.email = null;
+		evidence.domain = null;
+		await onStep(`${chain} is a chain / franchise website, not this company's own site — not used${dropped.length ? ` (${dropped.length} address(es) on it dropped)` : ""} (batch option "Chain / franchise guard")`, "warn");
+	}
+	if (!targets.skipOsint && !skippedNumbered) await onStep(`OSINT done · ${evidence.pagesScraped} pages · domain ${evidence.domain ?? "not found"} · ${evidence.emails.length} email(s) · ${evidence.phones.length} phone(s) · ${evidence.people.length} people`, evidence.pagesScraped ? "info" : "warn");
 	{
 		const before = evidence.people.length;
 		evidence.people = evidence.people.filter((p) => !(p.email && isNotForOutreach(p.email) && /^[A-Z]\.\s/.test(p.name)));
@@ -25401,6 +25637,18 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 			}
 		}
 	}
+	if (targets.preferMainMailbox === true && best && !isGenericRoleEmail(best.cand.email) && !(person && emailMatchesPerson(best.cand.email, person))) {
+		const current = best;
+		const dom = evidence.domain?.toLowerCase() ?? "";
+		const mainBox = assessedPairs.find((x) => {
+			const d = (x.cand.email.split("@")[1] ?? "").toLowerCase();
+			return x.cand.email !== current.cand.email && isGenericRoleEmail(x.cand.email) && !!dom && (d === dom || d.endsWith(`.${dom}`) || sameBrandDomain(d, dom)) && usable(x.assessment) && STATUS_RANK[x.assessment.status] >= STATUS_RANK[current.assessment.status] && x.assessment.confidence >= current.assessment.confidence;
+		});
+		if (mainBox) {
+			await onStep(`Using the company's main mailbox ${mainBox.cand.email} instead of ${current.cand.email}, which is not the named executive's${person ? ` (${person.name})` : ""} (batch option "Prefer the company's main mailbox")`);
+			best = mainBox;
+		}
+	}
 	const { reverseLookup } = await Promise.resolve().then(() => (init_osint_server(), osint_server_exports));
 	const companyRef = {
 		name: row.company_name,
@@ -25435,7 +25683,7 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 			await onStep("Reverse email check failed (network) — keeping original score", "warn");
 		}
 	}
-	if (phone) try {
+	if (phone && !skippedNumbered) try {
 		reversePhone = await reverseLookup(phone, "phone", companyRef, signal);
 		if (reversePhone.matched) await onStep(`Phone ${phone} confirmed for this company by ${reversePhone.confirmations} source(s)${reversePhone.sources.length ? `: ${reversePhone.sources.join(", ")}` : ""}`, "success");
 		else if (reversePhone.conflicting) {
@@ -25541,6 +25789,7 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 		await onStep("AI fallback disabled — returning OSINT-only result", "warn");
 		return osintOnlyResult();
 	}
+	if (skippedNumbered) return osintOnlyResult();
 	{
 		const down = aiDown.get(aiKeyId(model, keys));
 		if (down && down.until > Date.now()) return aiUnavailable(`${down.reason} — known from an earlier record`);
@@ -25933,8 +26182,12 @@ async function processClaimedRow(ctx, row) {
 			}
 			if (result.domain) {
 				const { data: sameSite } = await db.from("contacts").select("company_name, phone").eq("user_id", job.user_id).eq("domain", result.domain).neq("company_name", row.company_name).limit(20);
-				if (sameSite?.length && !sharedDomainAllowed(result.domain, row.company_name, sameSite, result.phone)) {
-					await step(`${result.domain} is already used by "${sameSite[0].company_name}" and matches neither company — dropped`, "warn");
+				const chainGuardOn = job.targets?.chainGuard === true;
+				const ownNames = [row.company_name, ...tradeNamesFromSourceRow(row.source_row ?? {})];
+				const sharedTooWidely = chainGuardOn && (sameSite?.length ?? 0) >= 2 && !ownNames.some((n) => n && domainResemblesName(result.domain, n));
+				if (sharedTooWidely) await step(`${result.domain} is already the website of ${sameSite.length} other companies (${sameSite.slice(0, 3).map((s) => `"${s.company_name ?? ""}"`).join(", ")}) and does not carry this company's name — dropped (batch option "Chain / franchise guard")`, "warn");
+				if (sameSite?.length && (sharedTooWidely || !sharedDomainAllowed(result.domain, row.company_name, sameSite, result.phone))) {
+					if (!sharedTooWidely) await step(`${result.domain} is already used by "${sameSite[0].company_name}" and matches neither company — dropped`, "warn");
 					const dropped = result.domain;
 					result.verification_details = {
 						...result.verification_details ?? {},

@@ -117,6 +117,11 @@ function JobsPage() {
     institutionalFallback: false,
     // 10 = everyone found (the old behaviour), 1 = main contact only
     contactsPerCompany: 10,
+    // optional checks, off unless the user ticks them
+    creditSaver: false,
+    chainGuard: false,
+    preferMainMailbox: false,
+    skipNumbered: false,
   });
 
   /** "settings" = use the Settings page value; otherwise a number of rows at the same time. */
@@ -778,7 +783,8 @@ function JobsPage() {
                   <span>
                     Ignore foreign companies
                     <span className="block text-xs text-muted-foreground">
-                      Drops results on foreign country domains (.fr, .us, .co.uk…)
+                      Drops websites of foreign look-alike companies (.fr, .us, .co.uk…). Once the company itself is
+                      confirmed, its email is kept even on another country&rsquo;s domain (acme.de for acme.ca).
                     </span>
                   </span>
                 </label>
@@ -812,6 +818,65 @@ function JobsPage() {
                     <span className="block text-xs text-muted-foreground">
                       When no named person is found, save the company as &ldquo;Direction - Company&rdquo; so it stays
                       contactable by phone / published mailbox. Never creates an email address.
+                    </span>
+                  </span>
+                </label>
+                <Label className="block pt-2">Optional checks (all off by default)</Label>
+                <label className="flex items-start gap-2 text-sm">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={targets.creditSaver}
+                    onCheckedChange={(v) => setTargets((t) => ({ ...t, creditSaver: Boolean(v) }))}
+                  />
+                  <span>
+                    Save Serper credits
+                    <span className="block text-xs text-muted-foreground">
+                      A Facebook / Instagram / LinkedIn search that found nothing for 12 companies in a row is skipped
+                      for the next 40 companies, then tried again. Websites and Maps are searched as usual.
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-sm">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={targets.chainGuard}
+                    onCheckedChange={(v) => setTargets((t) => ({ ...t, chainGuard: Boolean(v) }))}
+                  />
+                  <span>
+                    Chain / franchise guard
+                    <span className="block text-xs text-muted-foreground">
+                      A chain&rsquo;s website (Subway, Jean Coutu, RE/MAX…) is not taken as a franchise&rsquo;s own
+                      site, and a website already saved for 2 or more other companies is kept only when it carries this
+                      company&rsquo;s name. A website from your file is always kept.
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-sm">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={targets.preferMainMailbox}
+                    onCheckedChange={(v) => setTargets((t) => ({ ...t, preferMainMailbox: Boolean(v) }))}
+                  />
+                  <span>
+                    Prefer the company&rsquo;s main mailbox
+                    <span className="block text-xs text-muted-foreground">
+                      For big and multinational companies: when the address found belongs to a staff member who is not
+                      the named executive (often in another office or country), the company&rsquo;s own info@ /
+                      contact@ is used instead, if it is just as confirmed.
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-sm">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={targets.skipNumbered}
+                    onCheckedChange={(v) => setTargets((t) => ({ ...t, skipNumbered: Boolean(v) }))}
+                  />
+                  <span>
+                    Skip numbered companies
+                    <span className="block text-xs text-muted-foreground">
+                      &ldquo;9123-4567 Québec inc.&rdquo; with no trade name, website or email in the file is saved
+                      as not found without searching, so no credits are spent on it.
                     </span>
                   </span>
                 </label>

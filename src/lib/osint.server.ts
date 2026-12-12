@@ -249,6 +249,8 @@ export type OsintOptions = {
   signal?: AbortSignal | undefined;
   /** When this company's deadline ends (ms since epoch): the worker is told to stop in time. */
   deadlineAt?: number | undefined;
+  /** Batch option: the worker skips social searches that keep finding nothing (saves Serper credits). */
+  creditSaver?: boolean | undefined;
 };
 
 export type Evidence = {
@@ -1541,7 +1543,7 @@ export async function gatherEvidence(
   },
   options: OsintOptions = {},
 ): Promise<Evidence> {
-  const opt: Required<Omit<OsintOptions, "keywords" | "region" | "customSites" | "signal" | "deadlineAt">> & {
+  const opt: Required<Omit<OsintOptions, "keywords" | "region" | "customSites" | "signal" | "deadlineAt" | "creditSaver">> & {
     keywords: string;
     region: string;
     customSites: string[];
@@ -1598,6 +1600,7 @@ export async function gatherEvidence(
       domain_guess: opt.domainGuess !== false,
       deep_crawl: opt.deepCrawl !== false,
       serper: opt.serper !== false,
+      credit_saver: options.creditSaver === true,
     },
   }, options.signal);
   if (tool) {
@@ -1634,10 +1637,16 @@ export async function gatherEvidence(
     queries.push(`"${company.address}" "${company.postal_code ?? ""}"`);
   }
 
-  const results = opt.web ? await Promise.all(queries.map((q) => webSearch(q))) : [];
+  // These queries go to the free engines only. When Serper already answered with links
+  // for this company (worker summary "serper: N searches, M links", M > 0), they are
+  // skipped: Serper works, so the free engines are not needed. Otherwise they run as before.
+  const serperLinks = Number(/serper: \d+ searches, (\d+) links/.exec(tool?.searchSummary ?? "")?.[1] ?? 0);
+  const freeSearch = opt.web && !(serperLinks > 0);
+  const results = freeSearch ? await Promise.all(queries.map((q) => webSearch(q))) : [];
   const links = Array.from(new Set(results.flatMap((r) => r.links)));
   const snippets = results.flatMap((r) => r.snippets);
-  if (opt.web) trail.push(`web search: ${links.length} links, ${snippets.length} snippets`);
+  if (freeSearch) trail.push(`web search: ${links.length} links, ${snippets.length} snippets`);
+  else if (opt.web) trail.push(`web search: free engines skipped (Serper answered with ${serperLinks} links)`);
 
   // ---- Registry mirrors (official address, officers, legal name) ----
   let address: string | null = null;

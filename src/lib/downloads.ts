@@ -194,6 +194,13 @@ function describeTargets(targets: unknown): string[] {
     `Contacts per company: ${Number(t["contactsPerCompany"] ?? 10) <= 1 ? "single (main contact only)" : `up to ${Number(t["contactsPerCompany"] ?? 10)}`}`,
     `Ignore foreign companies: ${on("countryLock")} · Region: ${String(t["region"] ?? "Canada")}`,
   ];
+  const extras = [
+    t["creditSaver"] === true && "save Serper credits",
+    t["chainGuard"] === true && "chain / franchise guard",
+    t["preferMainMailbox"] === true && "prefer main mailbox",
+    t["skipNumbered"] === true && "skip numbered companies",
+  ].filter(Boolean);
+  if (extras.length) lines.push(`Optional checks: ${extras.join(", ")}`);
   if (t["keywords"]) lines.push(`Extra keywords: ${String(t["keywords"])}`);
   const sites = Array.isArray(t["customSites"]) ? (t["customSites"] as unknown[]).map(String) : [];
   if (sites.length) lines.push(`Specific websites: ${sites.join(", ")}`);

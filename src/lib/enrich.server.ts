@@ -29,6 +29,9 @@ import {
   emailMatchesCompany,
   domainResemblesName,
   cleanDomain,
+  sameBrandDomain,
+  isNumberedCompanyName,
+  isChainSiteForOther,
 } from "./domain-guard";
 import { MAX_IN_APP_PARALLEL_ROWS, RUNNER_ONLINE_WINDOW_MS, runnerServesUser } from "./parallel";
 import { buildSystemPrompt } from "./ai-prompt";
@@ -526,12 +529,18 @@ export async function assessEmail(email: string, ctx: AssessContext, signal?: Ab
   signals["educational"] = isEdu;
   signals["role_account"] = role;
 
-  const onCompanyDomain = Boolean(
+  const exactCompanyDomain = Boolean(
     ctx.companyDomain &&
       (domain === ctx.companyDomain.toLowerCase() || domain.endsWith(`.${ctx.companyDomain.toLowerCase()}`)),
   );
+  // acme.de for a company whose site is acme.ca: the same name on another country's
+  // ending is the company's main domain, used from anywhere.
+  const siblingDomain = !exactCompanyDomain && sameBrandDomain(domain, ctx.companyDomain);
+  const onCompanyDomain = exactCompanyDomain || siblingDomain;
   signals["on_company_domain"] = onCompanyDomain;
-  if (onCompanyDomain) reasons.push("Address is on the company's own web domain");
+  if (exactCompanyDomain) reasons.push("Address is on the company's own web domain");
+  if (siblingDomain)
+    reasons.push(`Address is on ${domain}, the same company name as its site ${ctx.companyDomain} (another country's ending)`);
   if (isEdu) reasons.push("Institutional / educational domain (.edu, university, college, school)");
 
   // Company match: does the local part directly identify the company name?
@@ -705,6 +714,14 @@ export type EnrichTargets = {
   allowGenericEmail?: boolean;
   /** Record the registry legal status (active / dissolved). Default on. */
   companyStatus?: boolean;
+  /** Skip social searches (Facebook, Instagram, LinkedIn) that keep finding nothing. Default off. */
+  creditSaver?: boolean;
+  /** Do not take a chain / franchise website, or one shared by many companies, as this company's site. Default off. */
+  chainGuard?: boolean;
+  /** Prefer the company's main mailbox over staff who are not the named executive. Default off. */
+  preferMainMailbox?: boolean;
+  /** Skip numbered companies (9123-4567 Québec inc.) that have no trade name. Default off. */
+  skipNumbered?: boolean;
 };
 
 
@@ -935,7 +952,9 @@ function candidateTier(
     return -1;
   }
 
-  const onOwn = !!domain && (mailDomain === domain.toLowerCase() || mailDomain.endsWith(`.${domain.toLowerCase()}`));
+  const onOwn =
+    !!domain &&
+    (mailDomain === domain.toLowerCase() || mailDomain.endsWith(`.${domain.toLowerCase()}`) || sameBrandDomain(mailDomain, domain));
   // Hiring / press / investor desks: kept only when nothing else is published.
   if (isNotForOutreach(email)) return 1;
   const isPersonal = looksPersonal(email, people);
@@ -1124,7 +1143,21 @@ export async function enrichCompany(
     sourceUrls: [],
     rawExecutionSources: [],
   };
-  if (targets.skipOsint) {
+  // Batch option: a numbered company ("9123-4567 Québec inc.") with no trade name and
+  // nothing in the file to start from has no name to search for: no search is spent on it.
+  const skippedNumbered =
+    targets.skipNumbered === true &&
+    !targets.skipOsint &&
+    isNumberedCompanyName(row.company_name) &&
+    !inputTradeNames.length &&
+    !known.website &&
+    !known.email;
+  if (skippedNumbered) {
+    await onStep(
+      `Skipped: "${row.company_name}" is a numbered company with no trade name in the file, so there is no name to search for (batch option "Skip numbered companies")`,
+      "warn",
+    );
+  } else if (targets.skipOsint) {
     await onStep("AI-only mode — skipping OSINT crawling, asking the AI agent directly", "warn");
   } else {
   try {
@@ -1157,6 +1190,7 @@ export async function enrichCompany(
         countryLock: targets.countryLock,
         customSites: targets.customSites,
         allowGenericEmail: targets.allowGenericEmail,
+        creditSaver: targets.creditSaver === true,
         signal,
       },
     );
@@ -1188,7 +1222,31 @@ export async function enrichCompany(
   }
   if (known.website && !evidence.domain) evidence.domain = known.website;
 
-  if (!targets.skipOsint)
+  // Batch option: a chain / franchise site (subway.com, jeancoutu.com …) found for a company
+  // whose own name does not carry that brand is the head office, not this company.
+  // A website given in the uploaded file is always kept.
+  if (
+    targets.chainGuard === true &&
+    evidence.domain &&
+    evidence.domain !== known.website &&
+    isChainSiteForOther(evidence.domain, [row.company_name, clean, ...inputTradeNames])
+  ) {
+    const chain = evidence.domain;
+    const onChain = (e: string) => {
+      const d = (e.split("@")[1] ?? "").toLowerCase();
+      return d === chain || d.endsWith(`.${chain}`) || sameBrandDomain(d, chain);
+    };
+    const dropped = evidence.emails.filter(onChain);
+    evidence.emails = evidence.emails.filter((e) => !onChain(e));
+    for (const p of evidence.people) if (p.email && onChain(p.email)) p.email = null;
+    evidence.domain = null;
+    await onStep(
+      `${chain} is a chain / franchise website, not this company's own site — not used${dropped.length ? ` (${dropped.length} address(es) on it dropped)` : ""} (batch option "Chain / franchise guard")`,
+      "warn",
+    );
+  }
+
+  if (!targets.skipOsint && !skippedNumbered)
     await onStep(
       `OSINT done · ${evidence.pagesScraped} pages · domain ${evidence.domain ?? "not found"} · ` +
         `${evidence.emails.length} email(s) · ${evidence.phones.length} phone(s) · ${evidence.people.length} people`,
@@ -1422,6 +1480,38 @@ export async function enrichCompany(
     }
   }
 
+  // Batch option "Prefer the company's main mailbox": in big and multinational companies the
+  // address found is often a staff member's in another office or country (katri.pehkonen@
+  // for Wärtsilä Canada). When it is not the named executive's and the company's own
+  // info@ / contact@ / ventes@ is just as confirmed, the main mailbox is used.
+  if (
+    targets.preferMainMailbox === true &&
+    best &&
+    !isGenericRoleEmail(best.cand.email) &&
+    !(person && emailMatchesPerson(best.cand.email, person))
+  ) {
+    const current = best;
+    const dom = evidence.domain?.toLowerCase() ?? "";
+    const mainBox = assessedPairs.find((x) => {
+      const d = (x.cand.email.split("@")[1] ?? "").toLowerCase();
+      return (
+        x.cand.email !== current.cand.email &&
+        isGenericRoleEmail(x.cand.email) &&
+        !!dom &&
+        (d === dom || d.endsWith(`.${dom}`) || sameBrandDomain(d, dom)) &&
+        usable(x.assessment) &&
+        STATUS_RANK[x.assessment.status] >= STATUS_RANK[current.assessment.status] &&
+        x.assessment.confidence >= current.assessment.confidence
+      );
+    });
+    if (mainBox) {
+      await onStep(
+        `Using the company's main mailbox ${mainBox.cand.email} instead of ${current.cand.email}, which is not the named executive's${person ? ` (${person.name})` : ""} (batch option "Prefer the company's main mailbox")`,
+      );
+      best = mainBox;
+    }
+  }
+
 
   // ---------- STAGE 1b — Reverse cross-check (no AI) ----------
   // Take what OSINT found and search the web for that exact email / phone to
@@ -1471,7 +1561,7 @@ export async function enrichCompany(
     }
   }
 
-  if (phone) {
+  if (phone && !skippedNumbered) {
     try {
       reversePhone = await reverseLookup(phone, "phone", companyRef, signal);
       if (reversePhone.matched) {
@@ -1648,6 +1738,7 @@ export async function enrichCompany(
     await onStep("AI fallback disabled — returning OSINT-only result", "warn");
     return osintOnlyResult();
   }
+  if (skippedNumbered) return osintOnlyResult();
 
   // A key that was refused a few minutes ago will be refused again: do not
   // spend the live web sweep (paid search credits) on a call that cannot work.
@@ -2218,11 +2309,32 @@ export async function processClaimedRow(ctx: RowRunContext, row: any): Promise<R
           .eq("domain", result.domain)
           .neq("company_name", row.company_name)
           .limit(20);
-        if (sameSite?.length && !sharedDomainAllowed(result.domain, row.company_name, sameSite, result.phone)) {
+        // Batch option "Chain / franchise guard": a site already saved for 2 or more other
+        // companies is kept only when it carries this company's own name (or trade name).
+        const chainGuardOn = (job.targets as EnrichTargets | null)?.chainGuard === true;
+        const ownNames = [row.company_name, ...tradeNamesFromSourceRow(row.source_row ?? {})];
+        const sharedTooWidely =
+          chainGuardOn &&
+          (sameSite?.length ?? 0) >= 2 &&
+          !ownNames.some((n) => n && domainResemblesName(result.domain!, n));
+        if (sharedTooWidely) {
           await step(
-            `${result.domain} is already used by "${sameSite[0]!.company_name}" and matches neither company — dropped`,
+            `${result.domain} is already the website of ${sameSite!.length} other companies (${sameSite!
+              .slice(0, 3)
+              .map((s: { company_name: string | null }) => `"${s.company_name ?? ""}"`)
+              .join(", ")}) and does not carry this company's name — dropped (batch option "Chain / franchise guard")`,
             "warn",
           );
+        }
+        if (
+          sameSite?.length &&
+          (sharedTooWidely || !sharedDomainAllowed(result.domain, row.company_name, sameSite, result.phone))
+        ) {
+          if (!sharedTooWidely)
+            await step(
+              `${result.domain} is already used by "${sameSite[0]!.company_name}" and matches neither company — dropped`,
+              "warn",
+            );
           const dropped = result.domain;
           result.verification_details = { ...(result.verification_details ?? {}), duplicate_domain: dropped };
           result.domain = null;

@@ -2117,6 +2117,36 @@ def remember_browser_refusal(host: str, why: str) -> None:
         _browser_refused[host] = (time.time() + 1800, why)
 
 
+# Batch option "save Serper credits": a social search (site:facebook.com ...) that found
+# nothing for 12 companies in a row is skipped for the next 40 companies, then tried again.
+SOCIAL_SAVER_EMPTY_RUN = 12
+SOCIAL_SAVER_PAUSE = 40
+_social_yield: Dict[str, Dict[str, int]] = {}
+
+
+def social_search_paused(key: str) -> Optional[str]:
+    st = _social_yield.get(key)
+    if st and st.get("skip_left", 0) > 0:
+        st["skip_left"] -= 1
+        return (f"the last {SOCIAL_SAVER_EMPTY_RUN} searches found nothing; "
+                f"tried again after {st['skip_left']} more companies")
+    return None
+
+
+def note_social_search(key: str, gave_something: bool) -> bool:
+    """Counts empty social searches in a row. True when the search has just been paused."""
+    st = _social_yield.setdefault(key, {"empty_in_a_row": 0, "skip_left": 0})
+    if gave_something:
+        st["empty_in_a_row"] = 0
+        return False
+    st["empty_in_a_row"] += 1
+    if st["empty_in_a_row"] >= SOCIAL_SAVER_EMPTY_RUN:
+        st["empty_in_a_row"] = 0
+        st["skip_left"] = SOCIAL_SAVER_PAUSE
+        return True
+    return False
+
+
 # Facebook answers "bad request (400)" to every page on some networks. After 3 in a
 # row its pages are not requested for 30 minutes, then tried again.
 _facebook_refusals: Dict[str, float] = {"in_a_row": 0, "skip_until": 0}
@@ -3888,6 +3918,13 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             continue
         if social_key in socials and social_key != "linkedin.com/in":
             continue
+        saver_on = WORKER_EXTRAS and sources.get("credit_saver", False)
+        if saver_on:
+            pause = social_search_paused(social_key)
+            if pause:
+                log.append(f"{social_key} search skipped to save Serper credits: {pause}")
+                continue
+        before_social = (len(emails), len(phones), len(people), social_key in socials, domain)
         try:
             found = await search(sq.strip())
             for candidate_url in found[:3]:
@@ -3951,6 +3988,11 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 log.append(f"{social_key}: Rejected non-matching search results")
         except Exception as e:
             log.append(f"{social_key} search failed: {e}")
+        if saver_on:
+            gave = (len(emails), len(phones), len(people), social_key in socials, domain) != before_social
+            if note_social_search(social_key, gave):
+                log.append(f"{social_key}: the last {SOCIAL_SAVER_EMPTY_RUN} searches found nothing for any company - "
+                           f"skipped for the next {SOCIAL_SAVER_PAUSE} companies to save Serper credits, then tried again")
 
     # a contact named in the uploaded file: look for that person's own published address
     known_raw = (body.contact_name or "").strip() if WORKER_EXTRAS else ""
