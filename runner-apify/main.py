@@ -2027,14 +2027,20 @@ if not APIFY_PROXY_PASSWORD and APIFY_TOKEN:
 APIFY_SEARCH = (os.environ.get("APIFY_SEARCH", "").strip().lower()
                 or ("serp" if APIFY_PROXY_PASSWORD else "actor" if APIFY_TOKEN else "off"))
 APIFY_SEARCH_ACTOR = os.environ.get("APIFY_SEARCH_ACTOR", "apify/google-search-scraper").strip().replace("/", "~")
-APIFY_MAX_SEARCHES = int(os.environ.get("APIFY_MAX_SEARCHES", "3000") or "3000")
+APIFY_MAX_SEARCHES = int(os.environ.get("APIFY_MAX_SEARCHES", "") or "1000")  # ~1000 x $0.0045 = $4.50 on the free tier
 APIFY_ROTATE = os.environ.get("APIFY_ROTATE", "1") != "0"
+APIFY_ACTOR_WAIT = float(os.environ.get("APIFY_ACTOR_WAIT", "100") or "100")  # seconds one actor run may take
+APIFY_ACTOR_MISSES = os.environ.get("APIFY_ACTOR_MISSES", "skip").strip().lower()  # skip | run
+APIFY_ACTOR_MEMORY = int(os.environ.get("APIFY_ACTOR_MEMORY", "2048") or "2048")  # MB per actor run (account limit: 16 GB at once)
 if os.environ.get("APIFY_KEEP_SERPER", "0") != "1" and APIFY_SEARCH != "off":
     SERPER_API_KEY = ""
 _apify_used = {"searches": 0, "proxy_sessions": 0, "rotations": 0}
 _apify_cache: Dict[str, List[str]] = {}
 # proxy session of the company being looked up (one IP per company)
 _proxy_session: "contextvars.ContextVar[str]" = contextvars.ContextVar("recyc_proxy_session", default="")
+# actor mode: (task of the company's actor run, the searches it holds)
+_apify_pending: "contextvars.ContextVar[Optional[Tuple[asyncio.Task, Set[str]]]]" = contextvars.ContextVar(
+    "recyc_apify_pending", default=None)
 
 
 def new_proxy_session() -> str:
@@ -2066,6 +2072,31 @@ def _make_proxy_url() -> str:
 
 
 ACTIVE_PROXY = _make_proxy_url() if WORKER_EXTRAS else ""
+
+
+def _apify_proxy_usable() -> bool:
+    """Apify's free plan has no "Proxy external access": its proxy works only inside
+    Apify's own actors. Checked once at start, so pages are not sent to a proxy that refuses them."""
+    if not ACTIVE_PROXY or PROXY_URL:
+        return True
+    try:
+        r = httpx.get("https://api.ipify.org?format=json", proxy=ACTIVE_PROXY, timeout=15)
+        if r.status_code == 200:
+            return True
+        why = r.text[:120]
+    except Exception as e:
+        why = str(e)[:160] or type(e).__name__
+    print(f"   [APIFY] proxy cannot be used from this PC ({why or 'refused'}). The free plan has no"
+          " 'Proxy external access': pages are read directly, without a proxy.", flush=True)
+    return False
+
+
+if ACTIVE_PROXY and not _apify_proxy_usable():
+    ACTIVE_PROXY = ""
+    if APIFY_SEARCH == "serp" and APIFY_TOKEN:
+        # the Google SERP proxy needs the same external access: search through the actor instead
+        APIFY_SEARCH = "actor"
+        print("   [APIFY] search switched to the actor (APIFY_SEARCH_ACTOR), which runs on Apify's side", flush=True)
 _proxy_down_until = 0.0
 _proxy_probe: Dict[str, float] = {"at": 0.0, "ok": 1.0}
 
@@ -2173,8 +2204,21 @@ async def apify_search(query: str) -> Tuple[int, List[str], str]:
     Status 0 means Apify search was not used."""
     if APIFY_SEARCH not in ("serp", "actor"):
         return 0, [], ""
+    query = " ".join(query.split())
     if query in _apify_cache:
         return 200, list(_apify_cache[query]), ""
+    pending = _apify_pending.get() if APIFY_SEARCH == "actor" else None
+    if pending and query in pending[1]:
+        # actor: the company's searches were sent together at the start (apify_prefetch)
+        try:
+            status, text = await asyncio.wait_for(asyncio.shield(pending[0]), timeout=APIFY_ACTOR_WAIT + 45)
+        except asyncio.TimeoutError:
+            return 0, [], ""
+        if query in _apify_cache:
+            return 200, list(_apify_cache[query]), ""
+        return status, [], text
+    if APIFY_SEARCH == "actor" and APIFY_ACTOR_MISSES != "run":
+        return 0, [], ""  # not known at the start: one actor start per search would take ~1 min
     if _apify_used["searches"] >= APIFY_MAX_SEARCHES:
         if _apify_used["searches"] == APIFY_MAX_SEARCHES:
             print(f"   [APIFY] APIFY_MAX_SEARCHES={APIFY_MAX_SEARCHES} reached - no more Apify searches"
@@ -2196,22 +2240,74 @@ async def apify_search(query: str) -> Tuple[int, List[str], str]:
         return r.status_code, links, r.text
     if not APIFY_TOKEN:
         return 0, [], ""
-    url = f"https://api.apify.com/v2/acts/{APIFY_SEARCH_ACTOR}/run-sync-get-dataset-items"
-    async with httpx.AsyncClient(timeout=90) as client:
-        r = await client.post(url, params={"token": APIFY_TOKEN, "timeout": 80},
-                              json={"queries": query, "maxPagesPerQuery": 1, "resultsPerPage": 10,
-                                    "countryCode": "ca", "languageCode": "fr", "mobileResults": False,
-                                    "saveHtml": False, "saveHtmlToKeyValueStore": False})
-    links = []
-    if r.status_code in (200, 201):
-        for item in (r.json() or []):
-            for it in (item.get("organicResults") or []):
-                u = it.get("url") or it.get("link") or ""
-                if u.startswith("http") and u not in links:
-                    links.append(u)
-        _apify_cache[query] = links
-        return 200, links, ""
-    return r.status_code, [], r.text[:300]
+    status, text = await apify_actor_run([query])
+    if query in _apify_cache:
+        return 200, list(_apify_cache[query]), ""
+    return status, [], text
+
+
+async def apify_actor_run(queries: List[str]) -> Tuple[int, str]:
+    """One actor run for several searches; the links of each go to _apify_cache.
+    The run is started in the background and read when it ends or when APIFY_ACTOR_WAIT
+    is up: pages finished by then are used (and paid), the rest of the run is stopped."""
+    base = "https://api.apify.com/v2"
+    tok = {"token": APIFY_TOKEN}
+    t0 = time.time()
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(f"{base}/acts/{APIFY_SEARCH_ACTOR}/runs",
+                                  params={**tok, "memory": APIFY_ACTOR_MEMORY, "timeout": int(APIFY_ACTOR_WAIT) + 60},
+                                  json={"queries": "\n".join(queries), "maxPagesPerQuery": 1, "resultsPerPage": 10,
+                                        "countryCode": "ca", "languageCode": "fr", "mobileResults": False,
+                                        "saveHtml": False, "saveHtmlToKeyValueStore": False})
+            if r.status_code not in (200, 201):
+                print(f"   [APIFY] actor refused: {apify_refusal(r.status_code, ' '.join(r.text.split()))}", flush=True)
+                return r.status_code, r.text[:300]
+            run = (r.json() or {}).get("data") or {}
+            run_id, dataset_id = run.get("id"), run.get("defaultDatasetId")
+            status = run.get("status")
+            while status in ("READY", "RUNNING") and time.time() - t0 < APIFY_ACTOR_WAIT:
+                wait = max(1, min(20, int(APIFY_ACTOR_WAIT - (time.time() - t0))))
+                rr = await client.get(f"{base}/actor-runs/{run_id}", params={**tok, "waitForFinish": wait})
+                status = ((rr.json() or {}).get("data") or {}).get("status", status)
+            if status in ("READY", "RUNNING"):
+                await client.post(f"{base}/actor-runs/{run_id}/abort", params=tok)
+                print(f"   [APIFY] actor still busy after {int(APIFY_ACTOR_WAIT)}s - stopped, using the pages it finished",
+                      flush=True)
+            items_r = await client.get(f"{base}/datasets/{dataset_id}/items", params={**tok, "clean": "true"})
+            items = items_r.json() if items_r.status_code == 200 else []
+    except Exception as e:
+        print(f"   [APIFY] actor run failed: {error_reason(e)}", flush=True)
+        return 0, ""
+    got: Dict[str, List[str]] = {}
+    by_key = {" ".join(q.lower().split()): q for q in queries}
+    for item in (items or []):
+        term = str(((item.get("searchQuery") or {}).get("term")) or "").strip()
+        bucket = got.setdefault(by_key.get(" ".join(term.lower().split()), term), [])
+        for it in (item.get("organicResults") or []):
+            u = it.get("url") or it.get("link") or ""
+            if u.startswith("http") and u not in bucket:
+                bucket.append(u)
+    for q, links in got.items():
+        _apify_cache[q] = links
+    print(f"   [APIFY] actor answered {len(got)} of {len(queries)} searches in {int(time.time() - t0)}s, "
+          f"{sum(len(v) for v in got.values())} links", flush=True)
+    return 200, ""
+
+
+def apify_prefetch(queries: List[str]) -> int:
+    """Actor mode: send this company's searches in one actor run, in the background.
+    Returns how many were sent."""
+    if APIFY_SEARCH != "actor" or not APIFY_TOKEN:
+        return 0
+    todo = [q for q in dict.fromkeys(" ".join(q.split()) for q in queries if q and q.strip()) if q not in _apify_cache]
+    room = APIFY_MAX_SEARCHES - _apify_used["searches"]
+    todo = todo[:max(0, room)]
+    if not todo:
+        return 0
+    _apify_used["searches"] += len(todo)
+    _apify_pending.set((asyncio.create_task(apify_actor_run(todo)), set(todo)))
+    return len(todo)
 
 
 def apify_refusal(status: int, text: str) -> str:
@@ -2226,7 +2322,7 @@ if WORKER_EXTRAS and (BRAVE_API_KEY or SERPER_API_KEY or GOOGLE_CSE_KEY or ACTIV
            ("Apify" if not PROXY_URL else urlparse(PROXY_URL).hostname) + f", used for: {PROXY_SCOPE}")
     print(f"   [SETUP] search APIs: {', '.join(_apis) or 'none (free engines)'} · proxy: {_px}", flush=True)
 print(f"   [APIFY] search: {APIFY_SEARCH}" + (f" (actor {APIFY_SEARCH_ACTOR})" if APIFY_SEARCH == "actor" else "")
-      + f" · proxy: {'yes' if ACTIVE_PROXY else 'NO (set APIFY_TOKEN)'}"
+      + f" · proxy: {'yes' if ACTIVE_PROXY else 'no (needs a paid plan with external access)' if APIFY_PROXY_PASSWORD else 'no (set APIFY_TOKEN)'}"
       + f" · new IP per company: {'yes' if APIFY_ROTATE and ACTIVE_PROXY and not PROXY_URL else 'no'}"
       + f" · max searches: {APIFY_MAX_SEARCHES}", flush=True)
 
@@ -3640,6 +3736,40 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                         print(f"      Discovered domain via DNS: {domain}", flush=True)
                         sync_state()
                         break
+
+    # Apify actor: the searches this company will need, sent together in one run that
+    # works in the background (one actor start is about a minute; ten would not fit).
+    if WORKER_EXTRAS and APIFY_SEARCH == "actor":
+        pre: List[str] = []
+        if not domain:
+            site_qs = [
+                f"{search_name} {city_str} Quebec site officiel",
+                f'"{search_name}" {city_str} contact courriel',
+                f"{search_name} Quebec official website",
+            ]
+            if input_trade_names and input_trade_names[0] != clean_name:
+                site_qs.insert(0, f"{input_trade_names[0]} {city_str} Quebec site officiel")
+            for alt in input_trade_names[1:4]:
+                site_qs.append(f"{alt} {city_str} Quebec")
+            if person_name:
+                job = (input_activity or "").split(",")[0].strip().lower()
+                site_qs.insert(0, f'"{person_name}" {job} {city_str}'.strip())
+            pre += site_qs[:3]  # each search is paid: the three that find most sites
+            if src_on("registry"):
+                pre.append(f'"{body.neq}"' if body.neq else f"{clean_name} Quebec registre entreprises")
+            if body.address or address:
+                pre.append(f'"{body.address or address}" {city_str} Quebec contact courriel')
+            if src_on("directories"):
+                pre.append(f"{search_name} {city_str} pages jaunes 411")
+        if src_on("facebook"):
+            pre.append(f'site:facebook.com "{search_name}" {city_str}')
+        if src_on("instagram"):
+            pre.append(f'site:instagram.com "{search_name}" {city_str}')
+        if src_on("linkedin"):
+            pre.append(f'site:linkedin.com/in "{search_name}" (president OR propriétaire OR directeur OR owner OR ceo OR fondat)')
+        sent = apify_prefetch(pre)
+        if sent:
+            log.append(f"Apify: {sent} Google searches sent together to the actor ({APIFY_SEARCH_ACTOR})")
 
     # search for the website
     if not domain:

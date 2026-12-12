@@ -27,13 +27,30 @@ APIFY_TOKEN=apify_api_xxxxxxxxxxxxxxxx
 The proxy password is read from the token at start, so `APIFY_PROXY_PASSWORD`
 can stay empty.
 
+## Free plan or paid plan
+
+- **Free plan**: Apify's proxy cannot be used from your own PC ("Proxy external access"
+  is a paid feature). The runner sees this at start, reads pages directly, and searches
+  Google through the actor `apify/google-search-scraper`, which runs on Apify's side.
+  Price on the free tier: $0.0045 per Google results page. One actor start takes about
+  a minute, so the searches a company needs are sent together in one run at the start
+  of the row (about 65 s for 6 searches); searches that only come up later are skipped.
+- **Paid plan with external access**: `APIFY_SEARCH=serp` (Google SERP proxy, 1–3 s per
+  search) and a new proxy IP per company are used automatically.
+
+Rough cost of 100 rows on the free tier: 2–8 searches per company → about $1.50–$3.50.
+`APIFY_MAX_SEARCHES` (default 1000, about $4.50) stops Apify searches before the $5
+monthly credit runs out.
+
 ## Settings (all optional, in `.env`)
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `APIFY_SEARCH` | `serp` | `serp` = Google through Apify's Google SERP proxy · `actor` = an Apify Store actor · `off` |
 | `APIFY_SEARCH_ACTOR` | `apify/google-search-scraper` | actor used when `APIFY_SEARCH=actor` |
-| `APIFY_MAX_SEARCHES` | `3000` | stop Apify searches after this many (per worker copy) — spending cap |
+| `APIFY_MAX_SEARCHES` | `1000` | stop Apify searches after this many (per worker copy) — spending cap |
+| `APIFY_ACTOR_MEMORY` | `2048` | MB per actor run (the account allows 16 GB at once) |
+| `APIFY_ACTOR_WAIT` | `100` | seconds an actor run may take; pages finished by then are used, the run is stopped |
 | `APIFY_ROTATE` | `1` | new proxy IP per company, and another one when a site blocks |
 | `APIFY_PROXY_SCOPE` | `pages` | what goes through the proxy: `search`, `pages` (company and directory pages), `all` (also the browser) |
 | `APIFY_PROXY_GROUPS` | empty | empty = datacenter; `RESIDENTIAL` = home IPs (fewer blocks, paid per GB) |
@@ -51,7 +68,7 @@ osint-worker\.venv\Scripts\python runner-apify\start.py
 The first lines show what is on:
 
 ```
-[APIFY] search: serp · proxy: yes · new IP per company: yes · max searches: 3000
+[APIFY] search: serp · proxy: yes · new IP per company: yes · max searches: 1000
 ```
 
 It uses ports 8100 / 8101 (the normal worker uses 8000 / 8001) and shows up in the
