@@ -1092,12 +1092,16 @@ NOT_PERSON_LOCAL_WORDS = {
     # hiring / press / one shop: candidatures@ is not "C. Andidatures", flagshiprome@ not "F. Lagshiprome"
     "candidature", "candidatures", "recruit", "recruiting", "recrutement", "careers", "career", "carriere",
     "carrieres", "emploi", "emplois", "jobs", "hiring", "flagship", "media", "medias", "presse", "press",
-    "privacy", "newsletter", "boutique",
+    "privacy", "newsletter", "boutique", "confidential", "confidentialite", "confidentiality",
 }
 
 
-def derive_executive_from_email(email: str, domain: str, site_words: Optional[Set[str]] = None) -> Optional[Dict[str, str]]:
-    """Name of the person behind an address on the company domain (jdalton@ -> J. Dalton)."""
+def derive_executive_from_email(email: str, domain: str, site_words: Optional[Set[str]] = None,
+                                page_text: Optional[str] = None) -> Optional[Dict[str, str]]:
+    """Name of the person behind an address on the company domain (jdalton@ -> J. Dalton).
+    page_text: the company's own pages, deaccented. When given, an initial + surname
+    mailbox is read as a name only if that surname is written on those pages
+    (maeva@ is not "M. Aeva", confidentialiterp@ is not "C. Onfidentialiterp")."""
     if not email or "@" not in email:
         return None
     local, em_domain = email.split("@", 1)
@@ -1142,6 +1146,8 @@ def derive_executive_from_email(email: str, domain: str, site_words: Optional[Se
     if m_init:
         init, surname = m_init.group(1).upper(), m_init.group(2).lower()
         if WORKER_EXTRAS and not plausible_surname(surname):
+            return None
+        if WORKER_EXTRAS and page_text is not None and not word_in(surname, page_text):
             return None
         if (surname not in NON_NAME_WORDS and
             not any(w in surname for w in DEPARTMENT_WORDS) and
@@ -1651,7 +1657,9 @@ async def search(query_or_url: str, link_filter=None, allow_browser: bool = True
                       flush=True)
             else:
                 print(f"   [SEARCH] serper (google): {clean_q[:90]!r} -> refused: {serper_refusal(sr)}", flush=True)
-            if got:
+            if got or (WORKER_EXTRAS and sr.status_code == 200):
+                # Serper works: an empty answer means Google has nothing either, and the free
+                # engines are not asked. They are used only when Serper is missing, refused or down.
                 serper_answered = True
         except Exception as e:
             _engine_failed("serper", e)
@@ -2109,6 +2117,36 @@ def remember_browser_refusal(host: str, why: str) -> None:
         _browser_refused[host] = (time.time() + 1800, why)
 
 
+# Facebook answers "bad request (400)" to every page on some networks. After 3 in a
+# row its pages are not requested for 30 minutes, then tried again.
+_facebook_refusals: Dict[str, float] = {"in_a_row": 0, "skip_until": 0}
+
+
+def is_facebook_host(host: str) -> bool:
+    return host == "facebook.com" or host.endswith(".facebook.com")
+
+
+def facebook_paused() -> Optional[str]:
+    left = _facebook_refusals["skip_until"] - time.time()
+    if left > 0:
+        return (f"Facebook answered 'bad request' to the last 3 pages from this network; "
+                f"its pages are skipped for {max(1, int(left // 60))} more min")
+    return None
+
+
+def note_facebook_answer(hurdle: Optional[str]) -> bool:
+    """Counts Facebook refusals in a row. True when Facebook has just been paused."""
+    if hurdle and "bad request" in hurdle:
+        _facebook_refusals["in_a_row"] += 1
+        if _facebook_refusals["in_a_row"] >= 3:
+            _facebook_refusals["in_a_row"] = 0
+            _facebook_refusals["skip_until"] = time.time() + 1800
+            return True
+    else:
+        _facebook_refusals["in_a_row"] = 0
+    return False
+
+
 def browser_cannot_help(host: str, first_hurdle: str) -> Optional[str]:
     """Why a browser retry would be wasted on this page (None = worth trying)."""
     if "999" in first_hurdle or host.endswith("linkedin.com"):
@@ -2117,6 +2155,9 @@ def browser_cannot_help(host: str, first_hurdle: str) -> Optional[str]:
         return "the page does not exist; the browser would get the same answer"
     if "file, not a page" in first_hurdle or "blocked list" in first_hurdle:
         return first_hurdle
+    if host == "canada411.ca" or host.endswith(".canada411.ca"):
+        return ("Canada411 refuses automated visitors, and in the browser its pages had nothing usable "
+                "either (0 of 173 in the last test run)")
     seen = _browser_refused.get(host)
     if seen and seen[0] > time.time():
         mins = max(1, int((time.time() - (seen[0] - 1800)) / 60))
@@ -2939,6 +2980,11 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
     browser_budget = MAX_OSINT_BROWSER_FALLBACKS
     own_site_retry = 1           # extra browser retry kept for the company's own website
     browser_used_on: List[str] = []
+    # host -> "slow" after a 429 that cleared on a slower retry, "stop" when it did not
+    rate_limited_hosts: Dict[str, str] = {}
+    # text of the company's own pages: a name read from a mailbox (jdalton@ -> J. Dalton)
+    # is kept only when that surname is written on these pages
+    site_text_parts: List[str] = []
     raw_execution_sources: List[Dict[str, Any]] = []
     domain_source = "input" if domain else ""
     sources = {k: bool(v) for k, v in (body.sources or {}).items()}
@@ -2971,7 +3017,40 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
 
     async def osint_fetch(url: str, wait_ms: int = 900) -> Dict[str, str]:
         nonlocal browser_budget
+        req_host = urlparse(url).netloc.lower().replace("www.", "")
+        if WORKER_EXTRAS:
+            if is_facebook_host(req_host):
+                paused = facebook_paused()
+                if paused:
+                    log.append(f"PAGE SKIPPED {url} -> {paused}")
+                    return {"html": "", "url": url, "ok": False, "status": 0, "hurdle": paused}
+            pace = rate_limited_hosts.get(req_host)
+            if pace == "stop":
+                why = "the site kept answering 'too many requests' (429); its other pages are skipped for this company"
+                log.append(f"PAGE SKIPPED {url} -> {why}")
+                return {"html": "", "url": url, "ok": False, "status": 429, "hurdle": why}
+            if pace == "slow":
+                await asyncio.sleep(2.0)  # one page every ~2 s on a site that asked to slow down
         direct = await fetch_text(url, wait_ms=wait_ms, allow_browser=False)
+        if WORKER_EXTRAS and is_facebook_host(req_host) and not direct.get("html"):
+            if note_facebook_answer(direct.get("hurdle")):
+                log.append("Facebook answered 'bad request' to 3 pages in a row: its pages are skipped for 30 min")
+        elif WORKER_EXTRAS and is_facebook_host(req_host):
+            note_facebook_answer(None)
+        def rate_limited(d: Dict[str, Any]) -> bool:
+            return not d.get("html") and (d.get("status") == 429 or "(429)" in (d.get("hurdle") or ""))
+
+        if WORKER_EXTRAS and rate_limited(direct):
+            if rate_limited_hosts.get(req_host) is None:
+                rate_limited_hosts[req_host] = "slow"
+                log.append(f"{req_host} answered 'too many requests' (429): waiting 5 s, then reading its pages more slowly")
+                await asyncio.sleep(5.0)
+                direct = await fetch_text(url, wait_ms=wait_ms, allow_browser=False)
+            if rate_limited(direct):
+                rate_limited_hosts[req_host] = "stop"
+                log.append(f"PAGE FAILED {url} -> too many requests - rate limited (429) again after waiting; "
+                           f"not retried in the browser, and the rest of {req_host} is skipped for this company")
+                return direct
         if WORKER_EXTRAS and is_block_page(direct.get("html", "")):
             direct = {**direct, "html": "", "ok": False, "blocked": True,
                       "hurdle": page_hurdle(0, direct.get("html", "")) or "blocked by firewall"}
@@ -3630,6 +3709,8 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                 continue
 
             markdown_content = clean_html_to_markdown(page_html)
+            if WORKER_EXTRAS and sum(len(t) for t in site_text_parts) < 800_000:
+                site_text_parts.append(deaccent(markdown_content))
 
             extraction_summary = []
             emails_found = clean_emails(EMAIL_RE.findall(page_html))
@@ -3975,6 +4056,7 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
         for src in raw_execution_sources:
             path = urlparse(src.get("url") or "").path.lower()
             site_path_words.update(w for w in re.split(r"[^a-z0-9]+", path) if len(w) >= 5)
+    own_site_text: Optional[str] = "\n".join(site_text_parts) if WORKER_EXTRAS else None
     if domain:
         exec_emails.sort(key=lambda e: 0 if e.endswith("@" + domain) else 1)
         generic_emails.sort(key=lambda e: 0 if e.endswith("@" + domain) else 1)
@@ -3987,6 +4069,11 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
                         owner["email"] = em
                         log.append(f"Email {em} belongs to {owner['name']} ({owner.get('title') or 'no title'})")
                         continue
+                    # nobody found on the pages owns it: a name is read from the mailbox only
+                    # when that surname is written on the company's own pages
+                    if derive_executive_from_email(em, domain, site_path_words, own_site_text) is None:
+                        log.append(f"No name taken from {em}: its letters are not a name written on the company's pages")
+                        derived = None
                 if derived and not any(p["name"].lower() == derived["name"].lower() for p in people):
                     people.append(derived)
                     log.append(f"Derived executive contact from email {em}: {derived['name']}")

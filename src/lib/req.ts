@@ -246,6 +246,22 @@ export const EMPLOYEE_BANDS = [
 export type EmployeeBandCode = (typeof EMPLOYEE_BANDS)[number]["code"];
 
 /**
+ * The size codes actually present in a file, in letter order (O first), each with
+ * its meaning when known. A file with codes A to J gets A to J, nothing more.
+ */
+export function employeeBandsInFile(counts: Record<string, number>): { code: string; label: string; tiny: boolean }[] {
+  return Object.keys(counts)
+    .filter((c) => (counts[c] ?? 0) > 0)
+    .sort((a, b) => (a === "O" ? -1 : b === "O" ? 1 : a.localeCompare(b)))
+    .map((code) => {
+      const known = EMPLOYEE_BANDS.find((b) => b.code === code);
+      return known
+        ? { code, label: known.label, tiny: known.tiny }
+        : { code, label: `${code} — code from the file`, tiny: false };
+    });
+}
+
+/**
  * Normalises whatever the file holds into a single band code.
  * Accepts letter codes (o/a/b...), plain counts (0, 3, 40) and ranges ("6-10").
  * Returns null when the row carries no employee information at all.
@@ -255,6 +271,9 @@ export function normaliseEmployeeBand(raw: unknown): string | null {
   if (!s) return null;
   const letter = s.toUpperCase().replace(/[^A-Z0-9]/g, "");
   if (/^[OABCDEFGH]$/.test(letter)) return letter;
+  // Any other single-letter code the file uses (I, J …) is kept as it is, so the
+  // filter can offer it. "N" means "not specified" in the REQ and stays empty.
+  if (/^[A-Z]$/.test(letter) && letter !== "N") return letter;
   const nums = s.match(/\d+/g);
   if (!nums) return null;
   const n = Number(nums[0]);

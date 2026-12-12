@@ -24721,7 +24721,7 @@ var ROLE_LOCAL = /^(info|contact|admin|sales|support|service|ventes|bureau|recep
 * message: hiring, press, investors, legal, one shop abroad (recruit@,
 * candidatures@, marine.media@, investor.relations@, flagshiprome@).
 */
-var NOT_FOR_OUTREACH_WORD = /^(recruit\w*|recrut\w*|careers?|carrieres?|candidatures?|cv|emplois?|jobs?|hiring|rh|hr|humanresources|ressourceshumaines|media|medias|presse|press|pr|investors?|investisseurs?|ir|privacy|confidentialite|dpo|legal|juridique|compliance|ethics|ethique|whistleblow\w*|noreply|donotreply|unsubscribe|newsletter|webmaster|flagship\w*)$/i;
+var NOT_FOR_OUTREACH_WORD = /^(recruit\w*|recrut\w*|careers?|carrieres?|candidatures?|cv|emplois?|jobs?|hiring|rh|hr|humanresources|ressourceshumaines|media|medias|presse|press|pr|investors?|investisseurs?|ir|privacy\w*|confidentialit\w*|confidential\w*|vieprivee|dpo|legal|juridique|compliance|ethics|ethique|whistleblow\w*|noreply|donotreply|unsubscribe|newsletter|webmaster|flagship\w*)$/i;
 function isNotForOutreach(email) {
 	const local = (email?.split("@")[0] ?? "").toLowerCase();
 	if (!local) return false;
@@ -25015,9 +25015,19 @@ function looksPersonal(email, people) {
 * a first.last address with nobody matching gets that name (frederic.mireault@ is
 * not "Camille L."); otherwise the main contact as before.
 */
+/**
+* The worker names some mailboxes after their letters (jdalton@ -> "J. Dalton",
+* title "Direction"). Such a name is a reading of the address, not a person seen
+* on a page or in the registry.
+*/
+var MAILBOX_NAME_TITLE = /^Direction(?: \/ Contact Ex[ée]cutif)?$/i;
+function isMailboxReadName(p) {
+	return !!p && !!p.email && MAILBOX_NAME_TITLE.test((p.title ?? "").trim());
+}
 function personForEmail(email, people, fallback) {
 	if (!email) return fallback;
 	const match = people.find((p) => emailMatchesPerson(email, p));
+	if (match && isMailboxReadName(match) && fallback && !isMailboxReadName(fallback)) return fallback;
 	if (match) return match;
 	const local = (email.split("@")[0] ?? "").toLowerCase();
 	const m = /^([a-z]{2,})[._-]([a-z]{2,})$/.exec(local);
@@ -25043,6 +25053,11 @@ function emailMatchesPerson(email, person) {
 	const firstName = parts[0];
 	if (bare === `${firstName}${lastName}` || bare === `${firstName[0]}${lastName}` || bare === `${lastName}${firstName[0]}`) return true;
 	return false;
+}
+function isGenericRoleEmail(email) {
+	if (!email || !email.includes("@")) return false;
+	const local = (email.split("@")[0] || "").toLowerCase();
+	return /^(info|contact|admin|support|service|services|ventes|sales|reception|facturation|billing|inquiry|general|bureau|accueil|courriel|email)$/.test(local);
 }
 /**
 * Higher tier = closer to a confirmed executive or verified company mailbox.
@@ -25338,6 +25353,8 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 	};
 	let best = null;
 	const assessedEmails = [];
+	const assessedPairs = [];
+	const usable = (a) => a.status !== "Unverified" && a.confidence >= 3;
 	for (const cand of candidates.slice(0, 8)) {
 		if (cand.tier <= 1 && best && best.cand.tier >= 4 && best.assessment.status !== "Unverified") {
 			await onStep(`Skipped ${cand.email} — an executive-level address was already confirmed`);
@@ -25360,11 +25377,29 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 		});
 		await onStep(`Verifying ${cand.email} (${cand.origin}, tier ${cand.tier}) → ${assessment.status} · score ${assessment.confidence}/5 · ${assessment.reasons.join("; ")}`, assessment.status === "Verified" ? "success" : assessment.status === "Invalid" ? "warn" : "info");
 		if (assessment.status === "Invalid") continue;
-		if (!best || cand.tier > best.cand.tier || cand.tier === best.cand.tier && (STATUS_RANK[assessment.status] > STATUS_RANK[best.assessment.status] || STATUS_RANK[assessment.status] === STATUS_RANK[best.assessment.status] && assessment.confidence > best.assessment.confidence)) best = {
+		assessedPairs.push({
+			cand,
+			assessment
+		});
+		const usableNow = usable(assessment);
+		const usableBest = best ? usable(best.assessment) : false;
+		if (!best || usableNow && !usableBest || usableNow === usableBest && (cand.tier > best.cand.tier || cand.tier === best.cand.tier && (STATUS_RANK[assessment.status] > STATUS_RANK[best.assessment.status] || STATUS_RANK[assessment.status] === STATUS_RANK[best.assessment.status] && assessment.confidence > best.assessment.confidence))) best = {
 			cand,
 			assessment
 		};
 		if (cand.tier >= 4 && assessment.status === "Verified" && assessment.confidence >= 5) break;
+	}
+	if (best && person && !isMailboxReadName(person) && !emailMatchesPerson(best.cand.email, person)) {
+		const owner = evidence.people.find((p) => emailMatchesPerson(best.cand.email, p));
+		if (owner && isMailboxReadName(owner)) {
+			const dom = evidence.domain?.toLowerCase() ?? "";
+			const current = best;
+			const roleBox = assessedPairs.find((x) => x.cand.email !== current.cand.email && isGenericRoleEmail(x.cand.email) && !!dom && (x.cand.email.toLowerCase().endsWith(`@${dom}`) || x.cand.email.toLowerCase().endsWith(`.${dom}`)) && STATUS_RANK[x.assessment.status] >= STATUS_RANK[current.assessment.status] && x.assessment.confidence >= current.assessment.confidence);
+			if (roleBox) {
+				await onStep(`Using ${roleBox.cand.email} instead of ${current.cand.email}: that address belongs to ${owner.name} (a name read from the address), not to ${person.name}`);
+				best = roleBox;
+			}
+		}
 	}
 	const { reverseLookup } = await Promise.resolve().then(() => (init_osint_server(), osint_server_exports));
 	const companyRef = {

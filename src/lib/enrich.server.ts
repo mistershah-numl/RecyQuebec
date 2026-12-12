@@ -370,7 +370,7 @@ const ROLE_LOCAL = /^(info|contact|admin|sales|support|service|ventes|bureau|rec
  * candidatures@, marine.media@, investor.relations@, flagshiprome@).
  */
 const NOT_FOR_OUTREACH_WORD =
-  /^(recruit\w*|recrut\w*|careers?|carrieres?|candidatures?|cv|emplois?|jobs?|hiring|rh|hr|humanresources|ressourceshumaines|media|medias|presse|press|pr|investors?|investisseurs?|ir|privacy|confidentialite|dpo|legal|juridique|compliance|ethics|ethique|whistleblow\w*|noreply|donotreply|unsubscribe|newsletter|webmaster|flagship\w*)$/i;
+  /^(recruit\w*|recrut\w*|careers?|carrieres?|candidatures?|cv|emplois?|jobs?|hiring|rh|hr|humanresources|ressourceshumaines|media|medias|presse|press|pr|investors?|investisseurs?|ir|privacy\w*|confidentialit\w*|confidential\w*|vieprivee|dpo|legal|juridique|compliance|ethics|ethique|whistleblow\w*|noreply|donotreply|unsubscribe|newsletter|webmaster|flagship\w*)$/i;
 
 export function isNotForOutreach(email: string | null | undefined): boolean {
   const local = (email?.split("@")[0] ?? "").toLowerCase();
@@ -843,6 +843,16 @@ function looksPersonal(email: string, people: { name: string }[]): boolean {
  * a first.last address with nobody matching gets that name (frederic.mireault@ is
  * not "Camille L."); otherwise the main contact as before.
  */
+/**
+ * The worker names some mailboxes after their letters (jdalton@ -> "J. Dalton",
+ * title "Direction"). Such a name is a reading of the address, not a person seen
+ * on a page or in the registry.
+ */
+const MAILBOX_NAME_TITLE = /^Direction(?: \/ Contact Ex[ée]cutif)?$/i;
+function isMailboxReadName(p: { name: string; title?: string | null; email?: string | null } | null | undefined): boolean {
+  return !!p && !!p.email && MAILBOX_NAME_TITLE.test((p.title ?? "").trim());
+}
+
 function personForEmail<P extends { name: string; title?: string | null }>(
   email: string | null,
   people: P[],
@@ -850,6 +860,8 @@ function personForEmail<P extends { name: string; title?: string | null }>(
 ): P | { name: string; title: string | null } | null {
   if (!email) return fallback;
   const match = people.find((p) => emailMatchesPerson(email, p));
+  // A name read from the mailbox never replaces an executive found on a page or in the registry.
+  if (match && isMailboxReadName(match) && fallback && !isMailboxReadName(fallback)) return fallback;
   if (match) return match;
   const local = (email.split("@")[0] ?? "").toLowerCase();
   const m = /^([a-z]{2,})[._-]([a-z]{2,})$/.exec(local);
@@ -1345,6 +1357,8 @@ export async function enrichCompany(
   const STATUS_RANK = { Verified: 3, "MX Verified": 2, Unverified: 1, Invalid: 0 } as const;
   let best: { cand: Candidate; assessment: EmailAssessment } | null = null;
   const assessedEmails: { email: string; status: EmailAssessment["status"]; confidence: number; source: string }[] = [];
+  const assessedPairs: { cand: Candidate; assessment: EmailAssessment }[] = [];
+  const usable = (a: EmailAssessment) => a.status !== "Unverified" && a.confidence >= 3;
 
   for (const cand of candidates.slice(0, 8)) {
     // Stop paying for department mailboxes once a personal one already worked.
@@ -1364,15 +1378,48 @@ export async function enrichCompany(
       assessment.status === "Verified" ? "success" : assessment.status === "Invalid" ? "warn" : "info",
     );
     if (assessment.status === "Invalid") continue;
+    assessedPairs.push({ cand, assessment });
+    // A confirmed address (3/5 or more, not Unverified) always beats an unconfirmed one,
+    // whatever its tier: info@bouty.com (4/5) wins over tim.duguay@eastlink.ca (2/5).
+    const usableNow = usable(assessment);
+    const usableBest = best ? usable(best.assessment) : false;
     const better =
       !best ||
-      cand.tier > best.cand.tier ||
-      (cand.tier === best.cand.tier &&
-        (STATUS_RANK[assessment.status] > STATUS_RANK[best.assessment.status] ||
-          (STATUS_RANK[assessment.status] === STATUS_RANK[best.assessment.status] &&
-            assessment.confidence > best.assessment.confidence)));
+      (usableNow && !usableBest) ||
+      (usableNow === usableBest &&
+        (cand.tier > best.cand.tier ||
+          (cand.tier === best.cand.tier &&
+            (STATUS_RANK[assessment.status] > STATUS_RANK[best.assessment.status] ||
+              (STATUS_RANK[assessment.status] === STATUS_RANK[best.assessment.status] &&
+                assessment.confidence > best.assessment.confidence)))));
     if (better) best = { cand, assessment };
     if (cand.tier >= 4 && assessment.status === "Verified" && assessment.confidence >= 5) break;
+  }
+
+  // dcastellanos@ belongs to someone known only from the address, while the registry or
+  // the site names the real executive (Robbie Turcotte): the company's own info@ /
+  // contact@, when it is just as confirmed, is the better door for that executive.
+  if (best && person && !isMailboxReadName(person) && !emailMatchesPerson(best.cand.email, person)) {
+    const owner = evidence.people.find((p) => emailMatchesPerson(best!.cand.email, p));
+    if (owner && isMailboxReadName(owner)) {
+      const dom = evidence.domain?.toLowerCase() ?? "";
+      const current = best;
+      const roleBox = assessedPairs.find(
+        (x) =>
+          x.cand.email !== current.cand.email &&
+          isGenericRoleEmail(x.cand.email) &&
+          !!dom &&
+          (x.cand.email.toLowerCase().endsWith(`@${dom}`) || x.cand.email.toLowerCase().endsWith(`.${dom}`)) &&
+          STATUS_RANK[x.assessment.status] >= STATUS_RANK[current.assessment.status] &&
+          x.assessment.confidence >= current.assessment.confidence,
+      );
+      if (roleBox) {
+        await onStep(
+          `Using ${roleBox.cand.email} instead of ${current.cand.email}: that address belongs to ${owner.name} (a name read from the address), not to ${person.name}`,
+        );
+        best = roleBox;
+      }
+    }
   }
 
 

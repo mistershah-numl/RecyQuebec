@@ -45,7 +45,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { AI_FALLBACK_THRESHOLDS, EMPLOYEE_BANDS, OSINT_SOURCES, availableModels, type ReqRow, type SavedAiService } from "@/lib/req";
+import { AI_FALLBACK_THRESHOLDS, EMPLOYEE_BANDS, OSINT_SOURCES, employeeBandsInFile, availableModels, type ReqRow, type SavedAiService } from "@/lib/req";
 import { COLUMN_ROLES, detectColumns, knownContactFromSourceRow, type ColumnMap, type ColumnRole } from "@/lib/columns";
 import { buildRows, readSpreadsheet, type LoadedSheet } from "@/lib/sheet-import";
 import { listAiServices } from "@/lib/ai-services.functions";
@@ -242,6 +242,12 @@ function JobsPage() {
   }, [rows]);
   /** Size codes (O, A … H) found in the file: the employee-count filter is shown only then. */
   const hasBandData = Object.keys(bandCounts.map).length > 0;
+  /** Only the codes this file really holds (A to J in one file, O to H in another). */
+  const bandsInFile = useMemo(() => employeeBandsInFile(bandCounts.map), [bandCounts]);
+  const skipPreset = (codes: string[]) => {
+    setSkipBands(new Set(codes.filter((c) => bandCounts.map[c])));
+    setStartRow(0);
+  };
   /** Rows left after the employee-count filter — everything downstream uses these. */
   const eligibleRows = useMemo(
     () =>
@@ -548,12 +554,12 @@ function JobsPage() {
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={() => {
-                      setSkipBands(new Set(EMPLOYEE_BANDS.filter((b) => b.tiny).map((b) => b.code)));
-                      setStartRow(0);
-                    }}
+                    onClick={() => skipPreset(EMPLOYEE_BANDS.filter((b) => b.tiny).map((b) => b.code))}
                   >
                     Skip 1-man shops (O, A, B)
+                  </Button>
+                  <Button type="button" size="sm" variant="outline" onClick={() => skipPreset(["A", "B", "C"])}>
+                    Skip A, B, C
                   </Button>
                   <Button
                     type="button"
@@ -569,11 +575,12 @@ function JobsPage() {
                 </div>
               </div>
               <p className="text-xs text-muted-foreground">
-                Tick a range to leave those companies out of this batch. They stay in your file, so you can
-                run them later as their own batch.
+                Codes found in this file: {bandsInFile.map((b) => b.code).join(", ")}. Tick a code to leave
+                those companies out of this batch. They stay in your file, so you can run them later as their
+                own batch.
               </p>
               <div className={`grid gap-2 sm:grid-cols-2 ${showRecent ? "" : "lg:grid-cols-3 xl:grid-cols-4"}`}>
-                {EMPLOYEE_BANDS.map((b) => (
+                {bandsInFile.map((b) => (
                   <label key={b.code} className="flex items-center gap-2 text-xs">
                     <Checkbox
                       checked={skipBands.has(b.code)}
