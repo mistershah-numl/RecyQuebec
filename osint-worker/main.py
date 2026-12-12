@@ -918,6 +918,8 @@ def clean_emails(raw: List[str]) -> List[str]:
     seen, cleaned = set(), []
     for e in raw:
         e = e.strip().strip(".,;:)'\"").lower()
+        if WORKER_EXTRAS:
+            e = re.sub(r"^(?:u00(?:3c|3e|22|27))+(?=[a-z0-9])", "", e)  # "u003csales@x.com" -> "sales@x.com"
         if not is_valid_email_syntax(e):
             continue
         if any(b in e for b in BAD_EMAIL_HINTS) or e in seen:
@@ -1898,6 +1900,36 @@ WORKER_EXTRAS = os.environ.get("WORKER_EXTRAS", "1") != "0"
 if WORKER_EXTRAS:
     # Do not start an address in the middle of a word: "Expédition@x.ca" is not "dition@x.ca".
     EMAIL_RE = re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+    # Pages that carry their text inside scripts keep it escaped: "\ninfo@ykk.ca" was read
+    # as "ninfo@ykk.ca" and "<sales@x.com" as "u003csales@x.com". The escapes are
+    # turned back into plain characters before addresses are read.
+    _ESCAPED_TEXT_RE = re.compile(r"\\[nrt]|\\?u00(?:3[ce]|22|27)|\\x3[ce]", re.IGNORECASE)
+
+    class _UnescapedEmailRe:
+        def __init__(self, rx: "re.Pattern[str]"):
+            self.rx = rx
+            self.pattern = rx.pattern
+
+        @staticmethod
+        def _plain(text: Any) -> Any:
+            if not isinstance(text, str) or "\\" not in text and "u00" not in text.lower():
+                return text
+            return _ESCAPED_TEXT_RE.sub(" ", re.sub(r"\\u0040", "@", text, flags=re.IGNORECASE))
+
+        def findall(self, text: Any, *a: Any) -> List[Any]:
+            return self.rx.findall(self._plain(text), *a)
+
+        def finditer(self, text: Any, *a: Any):
+            return self.rx.finditer(self._plain(text), *a)
+
+        def search(self, text: Any, *a: Any):
+            return self.rx.search(self._plain(text), *a)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.rx, name)
+
+    EMAIL_RE = _UnescapedEmailRe(EMAIL_RE)  # type: ignore[assignment]
 SEARXNG_URL = os.environ.get("SEARXNG_URL", "").strip().rstrip("/")
 
 # --- optional paid search API and optional proxy. All empty = searching and
@@ -2026,6 +2058,39 @@ def serper_refusal(r: Any) -> str:
     return f"HTTP {code} {why}" + (f" - {detail}" if detail else "")
 
 
+def _google_wrapped(url: str) -> bool:
+    host = urlparse(url or "").netloc.lower()
+    path = urlparse(url or "").path.lower()
+    return bool(re.search(r"(?:^|\.)google\.[a-z.]+$", host)) and path in ("/goto", "/url", "/aclk")
+
+
+async def unwrap_google_link(url: Optional[str], depth: int = 0) -> Optional[str]:
+    """Serper's Maps listings sometimes give the website as a Google redirect
+    (google.com/goto?url=...). Returns the site it leads to, or None."""
+    if not url or not _google_wrapped(url):
+        return url
+    for key in ("url", "q", "adurl"):
+        for v in parse_qs(urlparse(url).query).get(key, []):
+            if v.startswith("http") and not _google_wrapped(v):
+                return v
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=False, headers={"User-Agent": UA}) as client:
+            r = await client.get(url)
+        target = r.headers.get("location") or ""
+        if not target and r.text:
+            m = re.search(r"""(?:URL=|href=["']?)(https?://[^"'\s>]+)""", r.text, re.IGNORECASE)
+            target = m.group(1) if m else ""
+        target = target.replace("&amp;", "&")
+        if target.startswith("http"):
+            if not _google_wrapped(target):
+                return target
+            if depth < 2:
+                return await unwrap_google_link(target, depth + 1)
+    except Exception as e:
+        print(f"   [MAPS] website link from Google could not be followed: {error_reason(e)}", flush=True)
+    return None
+
+
 async def serper_places(query: str) -> Optional[Dict[str, Any]]:
     """Google Maps listing through Serper, same shape as the browser Maps result.
     None when Serper is not set up, unticked, or has no usable listing."""
@@ -2051,6 +2116,10 @@ async def serper_places(query: str) -> Optional[Dict[str, Any]]:
         res = {"title": p.get("title"), "address": p.get("address"),
                "phone": phone if re.search(r"\d{3}.*\d{4}", phone) else None,
                "website": p.get("website"), "via": "serper"}
+        if res["website"] and _google_wrapped(res["website"]):
+            real = await unwrap_google_link(res["website"])
+            print(f"   [MAPS] website behind Google's link: {real or 'not found'}", flush=True)
+            res["website"] = real
         if res["address"] or res["phone"] or res["website"]:
             res["html"] = (f"Serper places: {res['title'] or ''} | {res['address'] or ''} | "
                            f"{res['phone'] or ''} | {res['website'] or ''}")
@@ -2747,6 +2816,12 @@ def domain_candidates(names: List[str], limit: int = 45) -> List[str]:
         bases: List[str] = []
         if toks:
             bases += ["".join(toks), "-".join(toks)]
+            # "MGB Métaux Ouvrés" -> metauxouvres.ca: the name without its leading initials
+            rest = list(toks)
+            while WORKER_EXTRAS and len(rest) >= 2 and len(rest[0]) <= 3:
+                rest = rest[1:]
+            if WORKER_EXTRAS and len(rest) >= 2 and rest != toks:
+                bases += ["".join(rest), "-".join(rest)]
         if distinct:
             bases += ["".join(distinct), "-".join(distinct)]
             short += distinct[:2]
@@ -3195,6 +3270,8 @@ async def _osint_impl(body: OsintIn, state_box: Optional[Dict[str, Any]] = None)
             maps_addr = maps_result.get("address")
             maps_phone = maps_result.get("phone")
             maps_web = maps_result.get("website")
+            if WORKER_EXTRAS and maps_web and _google_wrapped(maps_web):
+                maps_web = await unwrap_google_link(maps_web)
 
             if maps_addr and not address:
                 address = maps_addr

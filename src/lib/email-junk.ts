@@ -7,6 +7,22 @@
 export const EMAIL_IN_TEXT_RE =
   /(?<![\p{L}\p{N}._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}/gu;
 
+/**
+ * Text taken from scripts keeps its escapes: "\ninfo@ykk.ca" reads as "ninfo@ykk.ca",
+ * "\u003csales@x.com" as "u003csales@x.com". Turns them back into spaces first.
+ */
+export function unescapeForEmails(text: string): string {
+  if (!text || (!text.includes("\\") && !/u00/i.test(text))) return text;
+  return text
+    .replace(/\\u0040/gi, "@")
+    .replace(/\\[nrt]|\\?u00(?:3[ce]|22|27)|\\x3[ce]/gi, " ");
+}
+
+/** Drops a leftover escape in front of an address ("u003csales@x.com" -> "sales@x.com"). */
+export function repairEscapedEmail(email: string): string {
+  return email.replace(/^(?:u00(?:3c|3e|22|27))+(?=[a-z0-9])/i, "");
+}
+
 const PLACEHOLDER_DOMAIN =
   /^(?:e-?mail|courriel|example|exemple|domain|domaine|yourdomain|your-domain|votredomaine|votre-domaine|votresite|monsite|mysite|yoursite|website|siteweb|company|compagnie|entreprise|placeholder|test|sample|email-address|adresse)\.[a-z.]+$/;
 

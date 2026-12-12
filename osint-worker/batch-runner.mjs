@@ -22260,6 +22260,18 @@ function isRoleMailbox(email) {
 	return ROLE_MAILBOX.test(first);
 }
 // src/lib/email-junk.ts
+/**
+* Text taken from scripts keeps its escapes: "\ninfo@ykk.ca" reads as "ninfo@ykk.ca",
+* "\u003csales@x.com" as "u003csales@x.com". Turns them back into spaces first.
+*/
+function unescapeForEmails(text) {
+	if (!text || !text.includes("\\") && !/u00/i.test(text)) return text;
+	return text.replace(/\\u0040/gi, "@").replace(/\\[nrt]|\\?u00(?:3[ce]|22|27)|\\x3[ce]/gi, " ");
+}
+/** Drops a leftover escape in front of an address ("u003csales@x.com" -> "sales@x.com"). */
+function repairEscapedEmail(email) {
+	return email.replace(/^(?:u00(?:3c|3e|22|27))+(?=[a-z0-9])/i, "");
+}
 function isPlaceholderEmail(raw) {
 	const e = raw.trim().toLowerCase();
 	const at = e.lastIndexOf("@");
@@ -22965,7 +22977,7 @@ async function workerOsint(input, parentSignal) {
 		const str = (v) => typeof v === "string" ? v : null;
 		const DUMMY_EMAIL_PATTERNS = /^(?:name|user|email|yourname|sample|test|dummy|username|someone|first\.last|firstname\.lastname|john\.doe|johndoe|nom|prenom|utilisateur|courriel)@/i;
 		const DUMMY_DOMAINS = /^(?:example\.(?:com|ca)|exemple\.(?:com|ca)|domaine\.(?:com|ca)|domain\.(?:com|ca)|placeholder\.com|test\.com|securityeye\.com|security\.com)$/i;
-		const sanitizeEmailList = (list) => list.filter((e) => typeof e === "string" && Boolean(e.trim())).map((e) => e.trim().toLowerCase()).filter((e) => {
+		const sanitizeEmailList = (list) => list.filter((e) => typeof e === "string" && Boolean(e.trim())).map((e) => repairEscapedEmail(e.trim().toLowerCase())).filter((e, i, arr) => arr.indexOf(e) === i).filter((e) => {
 			if (DUMMY_EMAIL_PATTERNS.test(e)) return false;
 			if (isPlaceholderEmail(e)) return false;
 			if (/^(?:site-firewall|firewall|abuse|postmaster|hostmaster|mailer-daemon|dmca)@/.test(e)) return false;
@@ -23202,7 +23214,7 @@ async function webSearch(query) {
 	};
 }
 function collectEmails(text, domainHint, companyName) {
-	return Array.from(new Set((text.match(EMAIL_IN_TEXT_RE) ?? []).map((e) => e.toLowerCase()))).filter((e) => !/\.(png|jpg|jpeg|gif|svg|webp|css|js)$/.test(e)).filter((e) => !isPlaceholderEmail(e)).filter((e) => {
+	return Array.from(new Set((unescapeForEmails(text).match(EMAIL_IN_TEXT_RE) ?? []).map((e) => repairEscapedEmail(e.toLowerCase())))).filter((e) => !/\.(png|jpg|jpeg|gif|svg|webp|css|js)$/.test(e)).filter((e) => !isPlaceholderEmail(e)).filter((e) => {
 		const at = e.split("@");
 		const local = at[0]?.trim();
 		const domain = cleanDomain(at[1]) || at[1]?.trim().toLowerCase();
@@ -25071,6 +25083,10 @@ async function assessEmail(email, ctx, signal) {
 	if (ctx.personName) nameMatch = localMatchesPerson(local, ctx.personName);
 	signals["name_match"] = nameMatch;
 	if (nameMatch) reasons.push(`Local part matches executive (${ctx.personName})`);
+	const otherPersonMatch = !nameMatch && (ctx.otherPeople ?? []).some((n) => localMatchesPerson(local, n));
+	if (otherPersonMatch) reasons.push("Local part matches a person named on the company's pages or in the registry");
+	const strangerFreeMail = freemail && !isEdu && !companyMatch && !nameMatch && !otherPersonMatch;
+	signals["stranger_free_mail"] = strangerFreeMail;
 	const email_type = nameMatch || ctx.origin === "pattern" ? "executive" : companyMatch || role || onCompanyDomain || isEdu ? "company" : freemail ? "personal" : "unknown";
 	const hasExecutive = Boolean(nameMatch || ctx.personName && ctx.personName.trim().length >= 3 || ctx.origin === "pattern");
 	let confidence;
@@ -25079,6 +25095,10 @@ async function assessEmail(email, ctx, signal) {
 		confidence = nameMatch ? 3 : 2;
 		status = nameMatch ? "MX Verified" : "Unverified";
 		reasons.push(`Address is on ${domain}, not on the company's site (${ctx.companyDomain}) — not proven to be the company's mailbox`);
+	} else if (strangerFreeMail) {
+		confidence = 2;
+		status = mentions >= 1 ? "MX Verified" : "Unverified";
+		reasons.push(`Free mailbox (${domain}) that names neither the company nor ${ctx.personName ?? "a person known at the company"} — not proven to be the company's`);
 	} else if (hasExecutive) {
 		if (mentions >= 2 && nameMatch) {
 			confidence = 5;
@@ -25564,7 +25584,8 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 		companyDomain: evidence.domain,
 		companyName: row.company_name,
 		personName: person?.name ?? null,
-		corpus
+		corpus,
+		otherPeople: evidence.people.filter((p) => p.name && p.name !== person?.name && !isMailboxReadName(p)).map((p) => p.name)
 	};
 	const raw = [];
 	if (ownDomainEmail) raw.push({
@@ -25602,6 +25623,7 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 		}, signal);
 		if (isNotForOutreach(cand.email) && assessment.status !== "Invalid") {
 			assessment.confidence = Math.min(assessment.confidence, 2);
+			if (assessment.status === "Verified") assessment.status = "MX Verified";
 			assessment.signals["not_for_outreach"] = true;
 			assessment.reasons.push("Hiring / press / investor / legal mailbox — real, but not the right door for outreach");
 		}
@@ -25666,8 +25688,8 @@ async function enrichCompany(rowIn, model, keys, targets, onStep = async () => {
 			a.signals["reverse_confirmations"] = reverseEmail.confirmations;
 			a.signals["reverse_unrelated"] = reverseEmail.unrelated;
 			if (reverseEmail.matched) {
-				a.confidence = Math.min(5, a.confidence + (reverseEmail.confirmations >= 2 ? 2 : 1));
-				if (a.status !== "Verified") a.status = "Verified";
+				a.confidence = Math.min(a.signals["not_for_outreach"] ? 2 : 5, a.confidence + (reverseEmail.confirmations >= 2 ? 2 : 1));
+				if (a.status !== "Verified" && !a.signals["not_for_outreach"]) a.status = "Verified";
 				a.reasons.push(`Reverse lookup: ${reverseEmail.confirmations} independent page(s) publish this address for this company${reverseEmail.sources.length ? ` (${reverseEmail.sources.join(", ")})` : ""}${reverseEmail.unrelated ? ` — also seen under ${reverseEmail.unrelated} unrelated listing(s), which does not disqualify it` : ""}`);
 				await onStep(`Reverse check passed → ${best.cand.email} confirmed for THIS company by ${reverseEmail.confirmations} source(s)${reverseEmail.sources.length ? `: ${reverseEmail.sources.join(", ")}` : ""}`, "success");
 			} else if (reverseEmail.conflicting) {

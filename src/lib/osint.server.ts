@@ -14,7 +14,7 @@
 //    boilerplate filters, and correlates evidence across Quebec public records.
 // ============================================================================
 
-import { EMAIL_IN_TEXT_RE, isPlaceholderEmail } from "./email-junk";
+import { EMAIL_IN_TEXT_RE, isPlaceholderEmail, repairEscapedEmail, unescapeForEmails } from "./email-junk";
 import { isBlockedSite, isFreeMailDomain, emailMatchesCompany, cleanDomain } from "./domain-guard";
 
 const UA =
@@ -577,7 +577,8 @@ export async function workerOsint(input: {
     const sanitizeEmailList = (list: unknown[]): string[] =>
       list
         .filter((e): e is string => typeof e === "string" && Boolean(e.trim()))
-        .map((e) => e.trim().toLowerCase())
+        .map((e) => repairEscapedEmail(e.trim().toLowerCase()))
+        .filter((e, i, arr) => arr.indexOf(e) === i)
         .filter((e) => {
           if (DUMMY_EMAIL_PATTERNS.test(e)) return false;
           if (isPlaceholderEmail(e)) return false;
@@ -880,7 +881,7 @@ export async function webSearch(query: string): Promise<{ links: string[]; snipp
 }
 
 function collectEmails(text: string, domainHint: string | null, companyName?: string | null): string[] {
-  return Array.from(new Set((text.match(EMAIL_IN_TEXT_RE) ?? []).map((e) => e.toLowerCase())))
+  return Array.from(new Set((unescapeForEmails(text).match(EMAIL_IN_TEXT_RE) ?? []).map((e) => repairEscapedEmail(e.toLowerCase()))))
     .filter((e) => !/\.(png|jpg|jpeg|gif|svg|webp|css|js)$/.test(e))
     .filter((e) => !isPlaceholderEmail(e))
     .filter((e) => {

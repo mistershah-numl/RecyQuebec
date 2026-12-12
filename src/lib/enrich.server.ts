@@ -457,6 +457,8 @@ export type AssessContext = {
   personName?: string | null;
   /** Raw page text collected during OSINT, used to count corroborating sources. */
   corpus?: string[];
+  /** Other people seen on the company's pages or in the registry (not names read from an address). */
+  otherPeople?: string[];
 };
 
 function nameTokens(name: string): string[] {
@@ -574,6 +576,12 @@ export async function assessEmail(email: string, ctx: AssessContext, signal?: Ab
   }
   signals["name_match"] = nameMatch;
   if (nameMatch) reasons.push(`Local part matches executive (${ctx.personName})`);
+  const otherPersonMatch = !nameMatch && (ctx.otherPeople ?? []).some((n) => localMatchesPerson(local, n));
+  if (otherPersonMatch) reasons.push("Local part matches a person named on the company's pages or in the registry");
+  // james.sanders@telus.net on a page about Literie Primo: a free mailbox that names
+  // neither the company nor anyone known at it is someone else's until proven otherwise.
+  const strangerFreeMail = freemail && !isEdu && !companyMatch && !nameMatch && !otherPersonMatch;
+  signals["stranger_free_mail"] = strangerFreeMail;
 
   const email_type: EmailAssessment["email_type"] = nameMatch || ctx.origin === "pattern"
     ? "executive"
@@ -603,6 +611,12 @@ export async function assessEmail(email: string, ctx: AssessContext, signal?: Ab
     status = nameMatch ? "MX Verified" : "Unverified";
     reasons.push(
       `Address is on ${domain}, not on the company's site (${ctx.companyDomain}) — not proven to be the company's mailbox`,
+    );
+  } else if (strangerFreeMail) {
+    confidence = 2;
+    status = mentions >= 1 ? "MX Verified" : "Unverified";
+    reasons.push(
+      `Free mailbox (${domain}) that names neither the company nor ${ctx.personName ?? "a person known at the company"} — not proven to be the company's`,
     );
   } else if (hasExecutive) {
     if (mentions >= 2 && nameMatch) {
@@ -1388,6 +1402,9 @@ export async function enrichCompany(
     companyName: row.company_name,
     personName: person?.name ?? null,
     corpus,
+    otherPeople: evidence.people
+      .filter((p) => p.name && p.name !== person?.name && !isMailboxReadName(p))
+      .map((p) => p.name),
   };
 
   type Candidate = { email: string; origin: AssessContext["origin"]; source: string; tier: number };
@@ -1427,6 +1444,8 @@ export async function enrichCompany(
     const assessment = await assessEmail(cand.email, { ...baseCtx, origin: cand.origin }, signal);
     if (isNotForOutreach(cand.email) && assessment.status !== "Invalid") {
       assessment.confidence = Math.min(assessment.confidence, 2);
+      // real and deliverable, but not counted among the verified outreach addresses
+      if (assessment.status === "Verified") assessment.status = "MX Verified";
       assessment.signals["not_for_outreach"] = true;
       assessment.reasons.push("Hiring / press / investor / legal mailbox — real, but not the right door for outreach");
     }
@@ -1533,8 +1552,8 @@ export async function enrichCompany(
         // A match with the target company wins outright: the same address also
         // showing up under unrelated businesses (shared agency / directory
         // spam) does not weaken a direct hit.
-        a.confidence = Math.min(5, a.confidence + (reverseEmail.confirmations >= 2 ? 2 : 1));
-        if (a.status !== "Verified") a.status = "Verified";
+        a.confidence = Math.min(a.signals["not_for_outreach"] ? 2 : 5, a.confidence + (reverseEmail.confirmations >= 2 ? 2 : 1));
+        if (a.status !== "Verified" && !a.signals["not_for_outreach"]) a.status = "Verified";
         a.reasons.push(
           `Reverse lookup: ${reverseEmail.confirmations} independent page(s) publish this address for this company${reverseEmail.sources.length ? ` (${reverseEmail.sources.join(", ")})` : ""}${reverseEmail.unrelated ? ` — also seen under ${reverseEmail.unrelated} unrelated listing(s), which does not disqualify it` : ""}`,
         );
@@ -2713,6 +2732,28 @@ export async function isRunnerOnline(db: AnySupabase, userId: string, userWorker
 }
 
 /**
+ * True when one of this user's dedicated runners has been seen in the last 12 hours,
+ * even if it is not online right now: the user works with a runner.
+ */
+async function runnerSeenRecently(db: AnySupabase, userId: string, userWorkerUrl?: string | null): Promise<boolean> {
+  try {
+    const since = new Date(Date.now() - 12 * 3600_000).toISOString();
+    const { data, error } = await db
+      .from("worker_runners")
+      .select("id,user_id,meta")
+      .gt("last_seen", since)
+      .or(`user_id.is.null,user_id.eq.${userId}`)
+      .limit(20);
+    return !error && Array.isArray(data) && data.some((r: any) => runnerServesUser(r, userId, userWorkerUrl ?? null));
+  } catch {
+    return false;
+  }
+}
+
+/** How long a new batch waits for the user's runner before the web app processes it itself. */
+const RUNNER_START_GRACE_MS = 3 * 60_000;
+
+/**
  * Processes ONE bounded batch for a job. Safe to call concurrently:
  * a database lease makes extra callers exit immediately.
  */
@@ -2735,6 +2776,18 @@ export async function processJobBatch(
   const ownWorkerUrl = (settings as { osint_worker_url?: string | null } | null)?.osint_worker_url ?? null;
   if (await isRunnerOnline(db, job.user_id, ownWorkerUrl)) {
     return { ok: true, reason: "runner", processed: 0, status: job.status };
+  }
+  // A batch started a few seconds before the runner: the web app took the first rows
+  // without the worker and saved them nearly empty. When this user works with a
+  // runner, a new batch waits a few minutes for it; after that the web app goes on
+  // processing as before.
+  const startedAt = job.started_at ? new Date(job.started_at).getTime() : 0;
+  if (
+    startedAt &&
+    Date.now() - startedAt < RUNNER_START_GRACE_MS &&
+    (await runnerSeenRecently(db, job.user_id, ownWorkerUrl))
+  ) {
+    return { ok: true, reason: "waiting_for_runner", processed: 0, status: job.status };
   }
   const batchSize = resolveParallelRows(job, settings, MAX_BATCH_SIZE);
   const rowTimeoutSeconds = resolveRowTimeoutSeconds(settings);
