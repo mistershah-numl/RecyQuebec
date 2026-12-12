@@ -1641,13 +1641,16 @@ export async function gatherEvidence(
   // These queries go to the free engines only. When Serper already answered with links
   // for this company (worker summary "serper: N searches, M links", M > 0), they are
   // skipped: Serper works, so the free engines are not needed. Otherwise they run as before.
-  const serperLinks = Number(/serper: \d+ searches, (\d+) links/.exec(tool?.searchSummary ?? "")?.[1] ?? 0);
+  // The Apify runner reports "apify: N searches, M links" the same way.
+  const googleAnswer = /(serper|apify): \d+ searches, (\d+) links/.exec(tool?.searchSummary ?? "");
+  const googleEngine = googleAnswer?.[1] === "apify" ? "Apify" : "Serper";
+  const serperLinks = Number(googleAnswer?.[2] ?? 0);
   const freeSearch = opt.web && !(serperLinks > 0);
   const results = freeSearch ? await Promise.all(queries.map((q) => webSearch(q))) : [];
   const links = Array.from(new Set(results.flatMap((r) => r.links)));
   const snippets = results.flatMap((r) => r.snippets);
   if (freeSearch) trail.push(`web search: ${links.length} links, ${snippets.length} snippets`);
-  else if (opt.web) trail.push(`web search: free engines skipped (Serper answered with ${serperLinks} links)`);
+  else if (opt.web) trail.push(`web search: free engines skipped (${googleEngine} answered with ${serperLinks} links)`);
 
   // ---- Registry mirrors (official address, officers, legal name) ----
   let address: string | null = null;

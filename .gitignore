@@ -61,3 +61,5 @@ osint-worker/recyc-runner.zip
 osint-worker/recyc-runner-others.zip
 osint-worker/recyc-runner/
 osint-worker/*.rar
+# Apify runner zips (they hold database keys)
+runner-apify/*.zip

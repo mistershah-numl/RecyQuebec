@@ -1,0 +1,5 @@
+# Linux / supercomputers need LF line endings in these files.
+*.sbatch text eol=lf
+start.py text eol=lf
+worker_backup.py text eol=lf
+*.mjs text eol=lf
