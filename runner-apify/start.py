@@ -96,6 +96,7 @@ SETTINGS = {
     "WORKER_EXTRAS": "1",          # read by main.py: 0 = exactly the previous extraction
     "WORKER_PORT": "8101",         # first worker copy port (8101, 8102, ...) - not the normal worker's 8001
     "BALANCER_PORT": "8100",       # one address for all copies; ngrok points here - not the normal worker's 8000
+    "RUNNER_PROXY_PORT": "8200",   # the runner's own local port (the normal runner uses 8100)
     "WORKER_FILE": "",             # default: main.py next to this file
     "RUNNER_FILE": "",             # default: batch-runner.mjs next to this file
     "BACKUP_DIR": "",              # default: runner-apify/backups (Colab: Google Drive if mounted)
@@ -856,6 +857,7 @@ if use_runner:
         "RUNNER_LOG_DIR": str(LOG_DIR),
         "RUNNER_BACKUP_DIR": str(BACKUP_DIR),
         "RUNNER_DB_LIMIT_MB": cfg["RUNNER_DB_LIMIT_MB"],
+        "RUNNER_PROXY_PORT": cfg["RUNNER_PROXY_PORT"],
         "RUNNER_LABEL": cfg["RUNNER_LABEL"] or (f"{HOST} (Apify, SLURM {os.environ['SLURM_JOB_ID']})"
                                                  if os.environ.get("SLURM_JOB_ID") else f"{HOST} (Apify)"),
         "RUNNER_DRAIN_SECONDS": cfg["RUNNER_DRAIN_SECONDS"],
